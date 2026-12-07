@@ -1,0 +1,13 @@
+services:
+  catalog:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - catalog_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  catalog_data:
