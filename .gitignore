@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*
+*.db
+*.csv
+__pycache__/
+backups/
+secrets/
