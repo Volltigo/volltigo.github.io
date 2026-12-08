@@ -17,6 +17,7 @@ import requests
 from catalog import db, meta
 from saleplan import API, ACCEPT, allegro_get, decimal_value, simulated_price, stock_value
 from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID
+from pricing import TARGET_MARGIN, profit_margin, required_price
 
 ENABLED = os.getenv("VOLTIGO_AUTO_PUBLISH", "0") == "1"
 WORKERS = max(1, min(5, int(os.getenv("VOLTIGO_PUBLISH_WORKERS", "3"))))
@@ -94,7 +95,7 @@ def review_one(token, row):
         return "hold", "Brak aktualnych stanów HomeScreen", offer_id
     cost = decimal_value(source["price"])
     qty = stock_value(source["quantity"])
-    if cost is None or qty < 2:
+    if cost is None or qty < 1:
         return "hold", "Niepewna cena lub stan magazynowy dostawcy", offer_id
 
     code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
@@ -140,17 +141,45 @@ def review_one(token, row):
     category = (offer.get("category") or {}).get("id")
     if not category:
         return "hold", "Brak kategorii w ofercie", offer_id
-    fees, error = request_fee(token, category, str(gross), offer)
-    if error:
-        return "hold", error, offer_id
-    real_profit = (gross / Decimal("1.23")) - cost - fees - OTHER_COSTS
-    target = max(MIN_MARGIN, cost * Decimal("0.20"))
-    if real_profit < target:
-        return "hold", "Prowizja zbyt duża; marża " + str(real_profit.quantize(Decimal("0.01"))), offer_id
+    # Final authority is the fee actually quoted by Allegro for THIS product.
+    # Repeat fee-preview after each price adjustment: a percentage estimate alone
+    # cannot authorize publication. A failed preview leaves the offer INACTIVE.
+    for attempt in range(5):
+        fees, error = request_fee(token, category, str(gross), offer)
+        if error or fees is None:
+            return "hold", error or "Brak prowizji Allegro", offer_id
+        margin, real_profit = profit_margin(gross, cost, fees)
+        if margin >= TARGET_MARGIN:
+            break
+        if attempt == 4:
+            return "hold", "Nie udało się uzyskać marży 30% po 5 kalkulacjach", offer_id
+        try:
+            new_gross = required_price(cost, gross, fees)
+        except (ValueError, ArithmeticError):
+            return "hold", "Opłaty nie pozwalają wyliczyć marży 30%", offer_id
+        if new_gross <= gross:
+            new_gross = gross + Decimal("0.01")
+        code = patch(token, offer_id, {
+            "sellingMode": {"price": {"amount": str(new_gross), "currency": "PLN"}}
+        })
+        if code not in (200, 202):
+            return "hold", "Zmiana ceny nie powiodła się: HTTP " + str(code), offer_id
+        time.sleep(2)
+        code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
+        if code != 200:
+            return "hold", "Nie potwierdzono poprawionej ceny", offer_id
+        gross = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
+        if gross is None or gross < new_gross:
+            return "hold", "Nowa cena jeszcze niepotwierdzona", offer_id
+    else:
+        return "hold", "Brak potwierdzonej marży 30%", offer_id
+
+    # Activate only when the fee preview at the confirmed price meets the target.
     status = patch(token, offer_id, {"publication": {"status": "ACTIVE"}})
     if status not in (200, 202):
         return "hold", "Nie udało się uruchomić: HTTP " + str(status), offer_id
-    return "activating", "Zlecono aktywację; przewidywany zysk " + str(
+    return "activating", "Zlecono aktywację; marża " + str(
+        (margin * 100).quantize(Decimal("0.01"))) + "%, zysk " + str(
         real_profit.quantize(Decimal("0.01"))), offer_id
 
 
