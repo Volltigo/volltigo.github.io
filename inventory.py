@@ -1,4 +1,10 @@
-"""Synchronize stock and minimum safe price of Voltigo-owned ACTIVE offers."""
+"""Audited pricing and inventory of Voltigo-owned Allegro offers.
+
+Old offers must not keep selling at unknown or outdated prices. Pause
+their stock first, then restore it only after a fresh supplier feed and
+an actual Allegro fee preview prove the required 30% sales margin.
+"""
+import json
 import os
 import threading
 import time
@@ -7,10 +13,56 @@ from decimal import Decimal
 import requests
 
 from catalog import db, meta, setmeta
-from saleplan import API, ACCEPT, decimal_value, stock_value, simulated_price, allegro_get
+from saleplan import API, ACCEPT, decimal_value, stock_value, allegro_get
+from pricing import pricing_ready, TARGET_MARGIN, profit_margin, required_price, PricingNotReady
 
 RUN = os.getenv("VOLTIGO_INVENTORY_SYNC", "1") == "1"
 INTERVAL_SEC = max(300, int(os.getenv("VOLTIGO_INVENTORY_SYNC_SECONDS", "1200")))
+
+
+def patch_offer(token, offer_id, changes):
+    r = requests.patch(
+        API + "/sale/product-offers/" + str(offer_id),
+        json=changes,
+        headers={"Authorization": f"Bearer {token}", "Accept": ACCEPT,
+                 "Content-Type": ACCEPT}, timeout=30
+    )
+    if r.status_code == 429 or r.status_code >= 500:
+        raise requests.RequestException("Allegro PATCH temporary HTTP " + str(r.status_code))
+    return r.status_code in (200, 202)
+
+
+def validated_offer(token, offer_id, original, net_cost):
+    """Raise price as needed, and confirm actual commission at the final price."""
+    # Import lazily to avoid the circular dependency with autolister/autopublish.
+    from autopublish import request_fee
+    offer = original
+    for attempt in range(5):
+        price = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
+        category = (offer.get("category") or {}).get("id")
+        if price is None or not category:
+            return False, "price/category missing"
+        fees, error = request_fee(token, category, str(price), offer)
+        if error or fees is None:
+            return False, "fee preview unavailable: " + str(error)
+        margin, profit = profit_margin(price, net_cost, fees)
+        if margin >= TARGET_MARGIN:
+            return True, "margin=" + str((margin * 100).quantize(Decimal("0.01")))
+        desired = required_price(net_cost, price, fees)
+        if desired <= price:
+            return False, "cannot raise price safely"
+        if not patch_offer(token, offer_id, {
+            "sellingMode": {"price": {"amount": str(desired), "currency": "PLN"}}
+        }):
+            return False, "Allegro rejected repricing"
+        time.sleep(2)
+        code, offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
+        if code != 200:
+            return False, "Allegro price confirmation unavailable"
+        confirmed = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
+        if confirmed is None or confirmed < desired:
+            return False, "new price not confirmed"
+    return False, "fee preview failed to converge"
 
 
 def sync_once(valid_token):
@@ -22,58 +74,101 @@ def sync_once(valid_token):
         last_success = meta(c, "last_success", "")
         rows = c.execute(
             """SELECT q.sku,q.offer_id,p.quantity,p.price AS cost_net
-            FROM allegro_queue q JOIN products p ON p.sku=q.sku
-            WHERE q.status='active' AND q.offer_id IS NOT NULL""").fetchall()
-    if not last_success:
-        print("VOLTIGO_INVENTORY: NO_CATALOG", flush=True)
-        return
-    try:
-        feed_age = time.time() - datetime.fromisoformat(last_success).timestamp()
-    except ValueError:
-        return
-    if feed_age > 8 * 3600:
-        print("VOLTIGO_INVENTORY: STALE_CATALOG", flush=True)
-        return
-    updates = 0
+               FROM allegro_queue q LEFT JOIN products p ON p.sku=q.sku
+               WHERE q.status IN ('active','activating') AND q.offer_id IS NOT NULL
+                 AND q.offer_id!=''"""
+        ).fetchall()
+
+    fresh = False
+    if last_success:
+        try:
+            age = time.time() - datetime.fromisoformat(last_success).timestamp()
+            fresh = -300 <= age <= 8 * 3600
+        except ValueError:
+            pass
+    configured, reason = pricing_ready()
+    if not configured:
+        print("VOLTIGO_INVENTORY: PRICE_NOT_READY " + reason, flush=True)
+    if not fresh:
+        print("VOLTIGO_INVENTORY: STALE_OR_MISSING_CATALOG", flush=True)
+
+    paused = 0
+    restored = 0
+    repriced = 0
+    failures = 0
     for row in rows:
         try:
-            code, offer = allegro_get(token, "/sale/product-offers/" + row["offer_id"])
+            offer_id = row["offer_id"]
+            code, offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
+            if code == 429:
+                break
             if code != 200:
+                failures += 1
                 continue
             if (offer.get("publication") or {}).get("status") != "ACTIVE":
                 continue
-            target_stock = min(10, max(0, stock_value(row["quantity"]) - 1))
+
+            # First eliminate the risk of a sale at the old price. This is
+            # reversible, and never deletes or duplicates the Allegro listing.
             old_stock = int((offer.get("stock") or {}).get("available") or 0)
-            target_price = simulated_price(decimal_value(row["cost_net"]))
-            old_price = str(((offer.get("sellingMode") or {}).get("price") or {}).get("amount") or "")
-            patch = {}
-            if target_stock != old_stock:
-                patch["stock"] = {"available": target_stock}
-            if target_stock and target_price and decimal_value(old_price) and Decimal(target_price) > Decimal(old_price):
-                patch["sellingMode"] = {"price": {"amount": target_price, "currency": "PLN"}}
-            if not patch:
+            if old_stock > 0:
+                if not patch_offer(token, offer_id, {"stock": {"available": 0}}):
+                    failures += 1
+                    continue
+                paused += 1
+                time.sleep(1)
+                code, offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
+                if code != 200 or int((offer.get("stock") or {}).get("available") or 0) != 0:
+                    failures += 1
+                    continue
+
+            cost = decimal_value(row["cost_net"])
+            quantity = stock_value(row["quantity"])
+            if not (configured and fresh and cost and quantity > 0):
                 continue
-            res = requests.patch(API + "/sale/product-offers/" + row["offer_id"],
-                json=patch, headers={"Authorization": f"Bearer {token}",
-                                    "Accept": ACCEPT, "Content-Type": ACCEPT}, timeout=25)
-            if res.status_code in (200, 202):
-                updates += 1
-                print("VOLTIGO_INVENTORY: UPDATED",
-                      {"sku": row["sku"], "offer": row["offer_id"], "stock": target_stock,
-                       "price_changed": "sellingMode" in patch}, flush=True)
-            elif res.status_code == 429:
-                break
-        except (requests.RequestException, ValueError, TypeError):
-            continue
-        time.sleep(2)
+            old_price = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
+            ok, detail = validated_offer(token, offer_id, offer, cost)
+            if not ok:
+                print("VOLTIGO_INVENTORY: HOLD",
+                      json.dumps({"sku": row["sku"], "reason": detail}, ensure_ascii=False),
+                      flush=True)
+                failures += 1
+                continue
+            new_code, verified_offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
+            if new_code != 200:
+                failures += 1
+                continue
+            new_price = decimal_value(((verified_offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
+            if old_price is not None and new_price is not None and new_price != old_price:
+                repriced += 1
+            if patch_offer(token, offer_id, {"stock": {"available": min(10, quantity)}}):
+                restored += 1
+                print("VOLTIGO_INVENTORY: AUDITED",
+                      json.dumps({"sku": row["sku"], "offer": offer_id,
+                                  "stock": min(10, quantity), "price": str(new_price),
+                                  "status": detail}, ensure_ascii=False), flush=True)
+            else:
+                failures += 1
+        except (requests.RequestException, ValueError, TypeError, ArithmeticError) as exc:
+            failures += 1
+            print("VOLTIGO_INVENTORY: SAFE_HOLD",
+                  json.dumps({"sku": row["sku"], "reason": str(exc)[:120]},
+                             ensure_ascii=False), flush=True)
+        time.sleep(1)
+
     with db() as c:
         setmeta(c, "inventory_last_check", datetime.now(timezone.utc).isoformat())
-        setmeta(c, "inventory_last_updates", str(updates))
+        setmeta(c, "inventory_last_updates", str(paused + restored + repriced))
         c.commit()
+    print("VOLTIGO_INVENTORY: SUMMARY",
+          json.dumps({"known_offers": len(rows), "paused": paused,
+                      "repriced": repriced, "restored": restored,
+                      "unresolved": failures, "pricing_ready": configured,
+                      "feed_fresh": fresh}), flush=True)
 
 
 def schedule(valid_token):
-    time.sleep(30)
+    time.sleep(15)
     while True:
         try:
             sync_once(valid_token)
