@@ -6,6 +6,7 @@ separate verified profitability and fulfilment gate.
 """
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sqlite3
 import threading
 import time
@@ -21,7 +22,8 @@ from saleplan import API, ACCEPT, valid_gtin, decimal_value, stock_value, simula
 
 RUN = os.getenv("VOLTIGO_AUTO_DRAFTS", "0") == "1"
 MAX_DRAFTS = max(1, min(100000, int(os.getenv("VOLTIGO_AUTO_DRAFT_LIMIT", "100"))))
-DELAY_SECONDS = max(1, min(30, int(os.getenv("VOLTIGO_AUTO_DRAFT_DELAY_SECONDS", "3"))))
+DELAY_SECONDS = max(0.1, min(30.0, float(os.getenv("VOLTIGO_AUTO_DRAFT_DELAY_SECONDS", "0.5"))))
+WORKERS = max(1, min(12, int(os.getenv("VOLTIGO_DRAFT_WORKERS", "8"))))
 SHIPPING_ID = os.getenv("ALLEGRO_SHIPPING_RATE_ID", "").strip()
 RETURN_ID = os.getenv("ALLEGRO_RETURN_POLICY_ID", "").strip()
 COMPLAINT_ID = os.getenv("ALLEGRO_COMPLAINT_POLICY_ID", "").strip()
@@ -165,65 +167,101 @@ def current_stats(conn):
             "blocked": counts.get("blocked", 0)}
 
 
+def process_product(token, row):
+    """One unit of work. All concurrency-safe bookkeeping is in SQLite."""
+    sku = str(row["sku"])
+    try:
+        state, offer_id, gross, message = try_draft(token, row)
+        with db() as c:
+            set_status(c, sku, state, offer_id, gross, message)
+        with WORKER_LOCK:
+            COUNTERS["latest"] = sku + ": " + state
+            COUNTERS["total_requests"] += 1
+        if state in ("ready", "draft", "existing"):
+            print("VOLTIGO_BATCH: CREATED",
+                  json.dumps({"sku": sku, "status": state, "offer_id": offer_id},
+                             ensure_ascii=False), flush=True)
+        return state
+    except requests.RequestException as exc:
+        # Keep retryable failures out of permanent "blocked" state.
+        with db() as c:
+            set_status(c, sku, "retry", "", "", str(exc)[:160])
+        print("VOLTIGO_BATCH: TRANSIENT " + sku + " " + str(exc)[:100], flush=True)
+        return "retry"
+    except (ValueError, sqlite3.Error) as exc:
+        with db() as c:
+            set_status(c, sku, "retry", "", "", str(exc)[:160])
+        print("VOLTIGO_BATCH: RETRY " + sku + " " + str(exc)[:100], flush=True)
+        return "retry"
+
+
+def claim_products(max_batch):
+    """Atomic reservation prevents duplicate offers in concurrent workers."""
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        records = c.execute(
+            """SELECT p.sku,p.ean,p.name,p.price,p.quantity
+               FROM products p
+               LEFT JOIN allegro_queue q ON q.sku=p.sku
+               WHERE p.sku IS NOT NULL AND p.sku!='' AND q.sku IS NULL
+               GROUP BY p.sku ORDER BY MIN(p.ordinal) LIMIT ?""",
+            (max_batch,)).fetchall()
+        when = now_iso()
+        c.executemany(
+            """INSERT OR IGNORE INTO allegro_queue
+               (sku,offer_id,status,price_gross,reason,updated_at,attempted_count)
+               VALUES (?, '', 'processing', '', '', ?, 0)""",
+            [(r["sku"], when) for r in records])
+        c.commit()
+        return [dict(r) for r in records]
+
+
 def run_worker(valid_token):
     with WORKER_LOCK:
         COUNTERS["active"] = True
-    print("VOLTIGO_BATCH: START limit=" + str(MAX_DRAFTS), flush=True)
-    idle_cycles = 0
+    print("VOLTIGO_BATCH: START limit=" + str(MAX_DRAFTS) +
+          " workers=" + str(WORKERS), flush=True)
     try:
-        while True:
-            if not all((SHIPPING_ID, RETURN_ID, COMPLAINT_ID)):
-                print("VOLTIGO_BATCH: MISSING_SELLER_POLICIES", flush=True)
-                break
-            with db() as c:
-                init_queue(c)
-                stats = current_stats(c)
-                if stats["draft_count"] >= MAX_DRAFTS:
-                    print("VOLTIGO_BATCH: DRAFT_LIMIT", stats["draft_count"], flush=True)
+        if not all((SHIPPING_ID, RETURN_ID, COMPLAINT_ID)):
+            print("VOLTIGO_BATCH: MISSING_SELLER_POLICIES", flush=True)
+            return
+        with db() as c:
+            init_queue(c)
+            # All "processing" work belonged to the previous stopped container.
+            c.execute("DELETE FROM allegro_queue WHERE status='processing'")
+            c.commit()
+        with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="offer") as pool:
+            batches = 0
+            while True:
+                with db() as c:
+                    stats = current_stats(c)
+                    if stats["draft_count"] >= MAX_DRAFTS:
+                        print("VOLTIGO_BATCH: DRAFT_LIMIT", stats["draft_count"], flush=True)
+                        break
+                token = valid_token()
+                if not token:
+                    print("VOLTIGO_BATCH: NEEDS_ALLEGRO_AUTH", flush=True)
                     break
-                candidates = c.execute(
-                    """SELECT p.sku,p.ean,p.name,p.price,p.quantity
-                       FROM products p LEFT JOIN allegro_queue q ON q.sku=p.sku
-                       WHERE p.sku IS NOT NULL AND p.sku!=''
-                       AND q.sku IS NULL
-                       ORDER BY p.ordinal LIMIT 30""").fetchall()
-            if not candidates:
-                print("VOLTIGO_BATCH: COMPLETE_NO_NEW_PRODUCTS", flush=True)
-                break
-            token = valid_token()
-            if not token:
-                print("VOLTIGO_BATCH: NEEDS_ALLEGRO_AUTH", flush=True)
-                break
-            progressed = 0
-            for product in candidates:
-                try:
-                    state, offer_id, gross, message = try_draft(token, product)
+                products = claim_products(WORKERS * 12)
+                if not products:
+                    print("VOLTIGO_BATCH: COMPLETE_NO_NEW_PRODUCTS", flush=True)
+                    break
+                futures = [pool.submit(process_product, token, p) for p in products]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        print("VOLTIGO_BATCH: WORKER_EXCEPTION " + str(exc)[:180], flush=True)
+                batches += 1
+                if batches % 5 == 0:
                     with db() as c:
-                        init_queue(c)
-                        set_status(c, product["sku"], state, offer_id, gross, message)
-                    with WORKER_LOCK:
-                        COUNTERS["latest"] = product["sku"] + ": " + state
-                        COUNTERS["total_requests"] += 1
-                    progressed += 1
-                    if state in ("ready", "draft", "existing"):
-                        print("VOLTIGO_BATCH: CREATED", json.dumps({
-                            "sku": product["sku"], "status": state,
-                            "offer_id": offer_id}, ensure_ascii=False), flush=True)
-                    elif progressed <= 3:
-                        print("VOLTIGO_BATCH: BLOCKED", json.dumps({
-                            "sku": product["sku"], "reason": message}, ensure_ascii=False), flush=True)
-                    time.sleep(DELAY_SECONDS)
-                except (requests.RequestException, sqlite3.Error) as exc:
-                    print("VOLTIGO_BATCH: PAUSE " + str(exc)[:110], flush=True)
-                    time.sleep(60)
-                    break
-            if progressed == 0:
-                idle_cycles += 1
-                if idle_cycles >= 5:
-                    break
-            else:
-                idle_cycles = 0
-            time.sleep(5)
+                        stats = current_stats(c)
+                    print("VOLTIGO_BATCH: PROGRESS",
+                          json.dumps({"processed": stats["total"], "ready": stats.get("ready", 0),
+                                      "draft": stats.get("draft", 0), "blocked": stats["blocked"]}),
+                          flush=True)
+                # Back off briefly rather than hitting burst request limits.
+                time.sleep(DELAY_SECONDS)
     except Exception as exc:
         print("VOLTIGO_BATCH: UNEXPECTED " + str(exc)[:200], flush=True)
     finally:
@@ -394,7 +432,8 @@ def register_autolister(app, protected, valid_token):
         with WORKER_LOCK:
             worker_state = COUNTERS.copy()
         return jsonify(stats=stats, latest=[dict(x) for x in latest], worker_active=worker_state["active"],
-                       limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS)
+                       limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS,
+                       concurrent_workers=WORKERS, batch_size=WORKERS * 12)
 
     if RUN:
         threading.Thread(target=pilot_fee_check, args=(valid_token,),
