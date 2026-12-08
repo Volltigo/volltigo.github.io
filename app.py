@@ -280,6 +280,31 @@ def feed_preview():
         return jsonify(error="Nie udało się pobrać danych HomeScreen"), 502
 
 
+def renew_permissions_once():
+    """Refresh a seller OAuth token once after the scope change in Allegro Developer Apps."""
+    marker = DATA_DIR / "scopes-20261208-refreshed"
+    if marker.exists():
+        return
+    old = read_tokens()
+    if not old or not old.get("refresh_token"):
+        print("VOLTIGO_SCOPES: NO_PREVIOUS_AUTHORIZATION", flush=True)
+        return
+    try:
+        res = oauth_post("token", {
+            "grant_type": "refresh_token",
+            "refresh_token": old["refresh_token"]
+        })
+        res.raise_for_status()
+        write_tokens(res.json())
+        marker.write_text("refreshed", encoding="utf-8")
+        print("VOLTIGO_SCOPES: REFRESH_SUCCESS", flush=True)
+    except (requests.RequestException, ValueError, KeyError, OSError):
+        print("VOLTIGO_SCOPES: REFRESH_FAILED", flush=True)
+
+
+renew_permissions_once()
+
+
 # HomeScreen CSV: pełny import, lokalna baza produktów i synchronizacja okresowa.
 from catalog import register_catalog
 register_catalog(app, protected)
