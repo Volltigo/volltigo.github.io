@@ -1,35 +1,82 @@
-"""Single source of truth for Voltigo pricing.
+"""Voltigo pricing: margin after real costs; fail closed when costs are unverified.
 
-The owner chose a 30% net margin on the selling price AFTER supplier cost,
-real Allegro commissions/fees, and logistics. Do not copy BaseLinker price rules.
-Sales VAT currently excluded from the price formula per owner instruction.
-Purchase VAT is conservatively included unless deductibility is explicitly set.
+HomeScreen account-level fulfillment fees and courier contracts are not public.
+Do NOT assume free packing, no supplier fee, or zero-cost delivery.
+All per-order expense inputs below are *actual gross costs borne by Voltigo*
+(including any unrecoverable VAT); full delivery cost is included conservatively
+even if a buyer might reimburse it separately. Separate shipping revenue must
+be reconciled at order level, not silently deducted from a product cost.
 """
 import os
 from decimal import Decimal, ROUND_CEILING, InvalidOperation
 
 
-def setting(name, default):
+class PricingNotReady(ValueError):
+    """Missing/invalid verified cost: never list or activate at a guessed price."""
+
+
+def config_decimal(name, default):
     try:
-        return Decimal(os.getenv(name, default))
+        value = Decimal(str(os.environ.get(name, default)).strip())
     except (InvalidOperation, ValueError):
-        raise RuntimeError("Invalid pricing configuration: " + name)
+        raise PricingNotReady("Invalid numeric pricing setting: " + name)
+    if not value.is_finite():
+        raise PricingNotReady("Non-finite pricing setting: " + name)
+    return value
 
 
-TARGET_MARGIN = setting("VOLTIGO_TARGET_MARGIN", "0.30")
-PURCHASE_VAT_FACTOR = setting("VOLTIGO_PURCHASE_VAT_FACTOR", "1.23")
-SALE_VAT_FACTOR = setting("VOLTIGO_SALE_VAT_FACTOR", "1")
-LOGISTICS_COST = setting("VOLTIGO_LOGISTICS_COST", "8.00")
-ESTIMATED_FEE_RATE = setting("VOLTIGO_ESTIMATED_FEE_RATE", "0.25")
+TARGET_MARGIN = config_decimal("VOLTIGO_TARGET_MARGIN", "0.30")
+PURCHASE_VAT_FACTOR = config_decimal("VOLTIGO_PURCHASE_VAT_FACTOR", "1.23")
+SALE_VAT_FACTOR = config_decimal("VOLTIGO_SALE_VAT_FACTOR", "1")
+ESTIMATED_FEE_RATE = config_decimal("VOLTIGO_ESTIMATED_FEE_RATE", "0.25")
 
 if not Decimal("0") < TARGET_MARGIN < Decimal("0.80"):
-    raise RuntimeError("Target margin outside safe bounds")
+    raise PricingNotReady("Invalid target margin")
 if not Decimal("1") <= PURCHASE_VAT_FACTOR <= Decimal("1.30"):
-    raise RuntimeError("Invalid purchase VAT factor")
+    raise PricingNotReady("Invalid supplier VAT factor")
 if not Decimal("1") <= SALE_VAT_FACTOR <= Decimal("1.30"):
-    raise RuntimeError("Invalid sales VAT factor")
-if LOGISTICS_COST < 0 or not Decimal("0") <= ESTIMATED_FEE_RATE < Decimal("0.60"):
-    raise RuntimeError("Invalid logistics/fee assumptions")
+    raise PricingNotReady("Invalid sales VAT factor")
+if not Decimal("0") <= ESTIMATED_FEE_RATE < Decimal("0.60"):
+    raise PricingNotReady("Invalid initial Allegro fee estimate")
+
+
+def _verified_cost(name):
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        raise PricingNotReady("Missing verified fulfillment charge: " + name)
+    try:
+        charge = Decimal(value.strip())
+    except (InvalidOperation, ValueError):
+        raise PricingNotReady("Invalid verified charge: " + name)
+    if not charge.is_finite() or charge < 0 or charge > Decimal("10000"):
+        raise PricingNotReady("Out-of-range verified charge: " + name)
+    return charge
+
+
+def fulfillment_cost():
+    # A true zero is permitted only when deliberately configured after
+    # verifying the agreement. No undocumented default 0 or 8 PLN.
+    packing = _verified_cost("VOLTIGO_HOMESCREEN_PACKING_GROSS")
+    courier = _verified_cost("VOLTIGO_COURIER_SHIPPING_GROSS")
+    supplier_flat = _verified_cost("VOLTIGO_HOMESCREEN_FEE_GROSS")
+    other = _verified_cost("VOLTIGO_OTHER_ORDER_COST_GROSS")
+    return packing + courier + supplier_flat + other
+
+
+def supplier_fee_rate():
+    rate = _verified_cost("VOLTIGO_HOMESCREEN_FEE_RATE")
+    if rate > Decimal("0.50"):
+        raise PricingNotReady("Supplier fee rate too large")
+    return rate
+
+
+def pricing_ready():
+    try:
+        fulfillment_cost()
+        supplier_fee_rate()
+    except PricingNotReady as exc:
+        return False, str(exc)
+    return True, "verified_cost_inputs_present"
 
 
 def round_up(value):
@@ -37,34 +84,39 @@ def round_up(value):
 
 
 def purchase_cost(cost_net):
-    return Decimal(cost_net) * PURCHASE_VAT_FACTOR + LOGISTICS_COST
+    net = Decimal(cost_net)
+    if not net.is_finite() or net <= 0:
+        raise PricingNotReady("Missing valid supplier purchase price")
+    supplier_gross = net * PURCHASE_VAT_FACTOR
+    return supplier_gross + fulfillment_cost() + net * supplier_fee_rate()
 
 
 def profit_margin(price_gross, cost_net, actual_fees):
     sale_net = Decimal(price_gross) / SALE_VAT_FACTOR
-    if sale_net <= 0:
+    if not sale_net.is_finite() or sale_net <= 0:
         return Decimal("-1"), Decimal("-1")
-    profit = sale_net - purchase_cost(cost_net) - Decimal(actual_fees)
+    commission = Decimal(actual_fees)
+    if not commission.is_finite() or commission < 0:
+        raise PricingNotReady("Invalid Allegro fee preview")
+    profit = sale_net - purchase_cost(cost_net) - commission
     return profit / sale_net, profit
 
 
 def initial_price(cost_net):
-    # A cautious starting estimate. Actual Allegro fee preview must validate
-    # every offer before it becomes ACTIVE; never rely only on this estimate.
     denominator = (Decimal("1") - TARGET_MARGIN) / SALE_VAT_FACTOR - ESTIMATED_FEE_RATE
     if denominator <= 0:
-        raise ValueError("Commission estimate leaves no profitable price")
+        raise PricingNotReady("Estimated Allegro fee too high for margin target")
     return round_up(purchase_cost(cost_net) / denominator)
 
 
 def required_price(cost_net, observed_gross, observed_fees):
     gross = Decimal(observed_gross)
-    if gross <= 0:
-        raise ValueError("Missing sale price for fee calculation")
-    # Fee-preview is category/offer-specific; use measured effective fee rate.
-    effective_fee_rate = Decimal(observed_fees) / gross
+    fees = Decimal(observed_fees)
+    if not gross.is_finite() or gross <= 0 or not fees.is_finite() or fees < 0:
+        raise PricingNotReady("Invalid Allegro fee preview")
+    effective_fee_rate = fees / gross
     denominator = (Decimal("1") - TARGET_MARGIN) / SALE_VAT_FACTOR - effective_fee_rate
     if denominator <= 0:
-        raise ValueError("Fees too high to achieve target margin")
-    # Small cushion to allow fee-preview rounding and tier discontinuities.
+        raise PricingNotReady("Allegro fees too high to achieve margin target")
+    # Estimate only: the final price still needs another real Allegro fee-preview.
     return round_up(purchase_cost(cost_net) / denominator * Decimal("1.005"))
