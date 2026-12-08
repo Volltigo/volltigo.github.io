@@ -63,7 +63,7 @@ PANEL = """
 <div id="approve" class="hidden"><p>Otwórz Allegro i zatwierdź dostęp dla VoltigoSystem:</p>
 <a class="action" id="link" target="_blank" rel="noopener noreferrer">Otwórz Allegro</a>
 <p>Kod:</p><p class="code" id="code"></p><p class="muted" id="progress"></p></div></section>
-<section class="box"><h2>HomeScreen / produkty</h2><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
+<section class="box"><h2>HomeScreen / produkty</h2><p><a class="action" href="/homescreen">Połącz automatyczne zamówienia HomeScreen</a></p><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
 <section class="box"><h2>Oferty Allegro</h2><p><a class="action" href="/orders">Zamówienia — automatyczny odbiór</a></p><p><a class="action" href="/auto">Automatyczne wystawianie — kolejka</a></p><p><a class="action" href="/allegro">Przygotowanie i kontrola wystawiania</a></p></section><section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
 <p class="muted">Import pełnego katalogu, reguły cenowe, automatyzacja ofert i zamówień to osobne etapy. Nic nie jest publikowane bez sprawdzenia konfiguracji.</p></section>
@@ -333,3 +333,8 @@ register_inventory(valid_token)
 # Aktywuj tylko oferty zweryfikowane pod kątem marży, dostawy, GTIN i dostępności.
 from autopublish import start as start_autopublish
 start_autopublish(valid_token)
+
+
+# Allegro -> HomeScreen REST Orders API: walidacja, przełączenie i panel klucza API.
+from homescreen_orders import register_homescreen
+register_homescreen(app, protected, valid_token)
