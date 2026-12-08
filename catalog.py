@@ -24,7 +24,7 @@ DB_PATH = DATA_DIR / "voltigo_catalog.sqlite3"
 FEED_URL = os.getenv("HOMESCREEN_CSV_URL", "").strip()
 SYNC_HOURS = max(1, int(os.getenv("HOMESCREEN_SYNC_HOURS", "6")))
 STATE_LOCK = threading.Lock()
-STATE = {"running": False, "processed": 0, "started": None, "error": None}
+STATE = {"running": False, "processed": 0, "started": None, "error": None, "last_attempt_ts": 0}
 
 HTML = r'''<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Voltigo — katalog HomeScreen</title>
@@ -118,14 +118,14 @@ def import_catalog():
         with requests.get(FEED_URL, stream=True, timeout=(20, 180),
                           headers={"User-Agent": "VoltigoCatalog/1.0", "Accept-Encoding": "gzip"}) as res:
             res.raise_for_status()
-            res.raw.decode_content = True
-            text_stream = io.TextIOWrapper(res.raw, encoding="utf-8-sig", errors="replace", newline="")
-            header = text_stream.readline()
-            if not header:
+            lines = res.iter_lines(chunk_size=65536, decode_unicode=False)
+            try:
+                first_line = next(lines)
+            except StopIteration:
                 raise ValueError("Plik HomeScreen jest pusty")
+            header = first_line.decode("utf-8-sig", "replace") + "\n"
             sep = max((",", ";", "\t", "|"), key=lambda s: header.count(s))
-            rows = csv.DictReader(iter([header]) if False else __chain_first(header, text_stream),
-                                  delimiter=sep)
+            rows = csv.DictReader(__chain_first(header, lines), delimiter=sep)
             if not rows.fieldnames or len(rows.fieldnames) < 2:
                 raise ValueError("Nie rozpoznano kolumn pliku CSV")
             csv.field_size_limit(16_777_216)
@@ -184,7 +184,8 @@ def import_catalog():
 
 def __chain_first(first, stream):
     yield first
-    yield from stream
+    for raw_line in stream:
+        yield raw_line.decode("utf-8", "replace") + "\n"
 
 
 def app_log_error(exc):
@@ -197,6 +198,7 @@ def sync_start():
         if STATE["running"]:
             return False
         STATE["running"] = True
+        STATE["last_attempt_ts"] = time.time()
     thread = threading.Thread(target=import_catalog, name="homescreen-csv-full-sync", daemon=True)
     thread.start()
     return True
@@ -213,7 +215,8 @@ def scheduler():
                 overdue = time.time() - timestamp >= SYNC_HOURS * 3600
             with STATE_LOCK:
                 running = STATE["running"]
-            if overdue and not running:
+                retry_allowed = time.time() - STATE["last_attempt_ts"] >= 3600
+            if overdue and not running and retry_allowed:
                 sync_start()
         except Exception as exc:
             app_log_error(exc)
