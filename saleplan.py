@@ -337,6 +337,17 @@ def register_sales(app, protected, valid_token):
                             pass
                 token = valid_token()
                 if token:
+                    try:
+                        import base64
+                        claims = json.loads(base64.urlsafe_b64decode(
+                            token.split(".")[1] + "===" ).decode("utf-8"))
+                        granted = claims.get("scope", [])
+                        if isinstance(granted, str):
+                            granted = granted.split(" ")
+                        print("VOLTIGO_TOKEN_SETTINGS_SCOPES",
+                              [x for x in granted if "settings" in x], flush=True)
+                    except (ValueError, IndexError, UnicodeError):
+                        print("VOLTIGO_TOKEN_SCOPE_UNAVAILABLE", flush=True)
                     for label, path, key in [
                         ("shipping", "/sale/shipping-rates", "shippingRates"),
                         ("returns", "/after-sales-service-conditions/return-policies", "returnPolicies"),
@@ -347,7 +358,8 @@ def register_sales(app, protected, valid_token):
                             print("VOLTIGO_POLICY", json.dumps({
                                 "type": label, "http": code, "count": len(items),
                                 "names": [str(p.get("name", ""))[:100] for p in items[:3]],
-                                "ids": [p.get("id") for p in items[:3]]
+                                "ids": [p.get("id") for p in items[:3]],
+                                "error_details": str(data.get("errors", data.get("message", "")))[:350] if code != 200 else ""
                             }, ensure_ascii=False), flush=True)
                         except requests.RequestException:
                             print("VOLTIGO_POLICY", label, "NETWORK_ERROR", flush=True)
