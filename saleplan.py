@@ -363,6 +363,59 @@ def register_sales(app, protected, valid_token):
                             }, ensure_ascii=False), flush=True)
                         except requests.RequestException:
                             print("VOLTIGO_POLICY", label, "NETWORK_ERROR", flush=True)
+                # Audit seller shipping schedules before reusing one for dropshipping.
+                if token:
+                    try:
+                        ship_code, ship_data = allegro_get(token, "/sale/shipping-rates", {"limit": 50})
+                        if ship_code == 200:
+                            names = []
+                            for rate_item in ship_data.get("shippingRates", []):
+                                rid = rate_item.get("id")
+                                s_code, details = allegro_get(token, "/sale/shipping-rates/" + str(rid))
+                                names.append({"name": rate_item.get("name"), "id": rid,
+                                             "http": s_code,
+                                             "type": details.get("type"),
+                                             "dispatch_country": details.get("dispatchCountry"),
+                                             "method_count": len(details.get("rates") or []),
+                                             "managed": (details.get("features") or {}).get("managedByAllegro")})
+                            print("VOLTIGO_SHIPPING_AUDIT",
+                                  json.dumps(names, ensure_ascii=False), flush=True)
+                    except (requests.RequestException, ValueError):
+                        print("VOLTIGO_SHIPPING_AUDIT ERROR", flush=True)
+
+                # Attach user's EXISTING seller conditions to the one inactive test
+                # draft. Do not start sales until delivery prices are verified.
+                draft_id = info.get("id")
+                if token and draft_id:
+                    with db() as c:
+                        already = meta(c, "allegro_test_draft_policies_attached")
+                    if already != str(draft_id):
+                        changes = {
+                            "delivery": {"shippingRates": {"name": "Nasz cennik"}},
+                            "afterSalesServices": {
+                                "returnPolicy": {"name": "nasze zwroty"},
+                                "impliedWarranty": {"name": "nasze reklamacje"}
+                            }
+                        }
+                        try:
+                            resp = requests.patch(
+                                API + "/sale/product-offers/" + str(draft_id),
+                                json=changes,
+                                headers={"Authorization": f"Bearer {token}",
+                                         "Accept": ACCEPT, "Content-Type": ACCEPT},
+                                timeout=25)
+                            ans = resp.json() if resp.content else {}
+                            print("VOLTIGO_DRAFT_POLICY_PATCH",
+                                  json.dumps({"http": resp.status_code,
+                                              "errors": (ans.get("errors") or [])[:3],
+                                              "validation": ((ans.get("validation") or {}).get("errors") or [])[:5]},
+                                             ensure_ascii=False), flush=True)
+                            if resp.status_code in (200, 202):
+                                with db() as c:
+                                    setmeta(c, "allegro_test_draft_policies_attached", draft_id)
+                                    c.commit()
+                        except (requests.RequestException, ValueError):
+                            print("VOLTIGO_DRAFT_POLICY_PATCH NETWORK_ERROR", flush=True)
                 print("VOLTIGO_DRAFT_AUTO",
                       json.dumps({"created": bool(info.get("created")),
                                   "id": info.get("id"),
