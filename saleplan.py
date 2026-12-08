@@ -291,6 +291,10 @@ def register_sales(app, protected, valid_token):
         time.sleep(12)
         with app.app_context():
             try:
+                with db() as check_db:
+                    check_rows = check_db.execute("SELECT sku,ean,price,quantity FROM products ORDER BY ordinal LIMIT 3").fetchall()
+                    print("VOLTIGO_PRICE_SAMPLES",
+                          json.dumps([dict(x) for x in check_rows], ensure_ascii=False), flush=True)
                 result = _draft_one_impl()
                 response = result[0] if isinstance(result, tuple) else result
                 info = response.get_json(silent=True) or {}
@@ -298,7 +302,8 @@ def register_sales(app, protected, valid_token):
                       json.dumps({"created": bool(info.get("created")),
                                   "id": info.get("id"),
                                   "error": str(info.get("error", ""))[:180],
-                                  "validation_count": len(info.get("validation_errors", []))},
+                                  "validation_count": len(info.get("validation_errors", [])),
+                                  "details": str(info.get("examples", ""))[:250]},
                                  ensure_ascii=False), flush=True)
             except Exception:
                 app.logger.exception("Voltigo test draft failed")
