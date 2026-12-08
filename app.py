@@ -323,3 +323,8 @@ register_autolister(app, protected, valid_token)
 # Allegro: wykrywanie opłaconych zamówień bez przechowywania danych osobowych.
 from orders import register_orders
 register_orders(app, protected, valid_token)
+
+
+# Aktywne oferty Voltigo: automatyczne odświeżanie stanów i minimalnej ceny.
+from inventory import register_inventory
+register_inventory(valid_token)
