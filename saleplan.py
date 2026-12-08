@@ -195,9 +195,7 @@ def register_sales(app, protected, valid_token):
                 output[label] = {"available": False, "message": "Błąd sieci"}
         return jsonify(output)
 
-    @app.post("/api/allegro/draft-one")
-    @protected
-    def allegro_draft_one():
+    def _draft_one_impl():
         # One inactive draft only, never ACTIVE. Manual button triggers the test.
         with TEST_LOCK:
             with db() as c:
@@ -210,7 +208,7 @@ def register_sales(app, protected, valid_token):
                 return jsonify(error="Brak aktywnego połączenia z Allegro"), 409
             with db() as c:
                 rows = c.execute(
-                    "SELECT sku,ean,name,price,quantity FROM products ORDER BY ordinal LIMIT 500").fetchall()
+                    "SELECT sku,ean,name,price,quantity FROM products ORDER BY ordinal LIMIT 80").fetchall()
             errors = []
             for product in rows:
                 if not valid_gtin(product["ean"]):
@@ -281,3 +279,29 @@ def register_sales(app, protected, valid_token):
                                details=(answer.get("errors") or [])[:6]), 422
             return jsonify(error="Nie znalazłem produktu do bezpiecznego szkicu. Sprawdź EAN, dostępność i ceny",
                            examples=errors), 409
+
+
+    @app.post("/api/allegro/draft-one")
+    @protected
+    def allegro_draft_one():
+        return _draft_one_impl()
+
+    def auto_one_draft():
+        # One inactive test, only when explicitly enabled in Railway variables.
+        time.sleep(12)
+        with app.app_context():
+            try:
+                result = _draft_one_impl()
+                response = result[0] if isinstance(result, tuple) else result
+                info = response.get_json(silent=True) or {}
+                print("VOLTIGO_DRAFT_AUTO",
+                      json.dumps({"created": bool(info.get("created")),
+                                  "id": info.get("id"),
+                                  "error": str(info.get("error", ""))[:180],
+                                  "validation_count": len(info.get("validation_errors", []))},
+                                 ensure_ascii=False), flush=True)
+            except Exception:
+                app.logger.exception("Voltigo test draft failed")
+
+    if os.getenv("ALLEGRO_AUTO_TEST_DRAFT", "0") == "1":
+        threading.Thread(target=auto_one_draft, name="voltigo-one-test-draft", daemon=True).start()
