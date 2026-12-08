@@ -63,7 +63,7 @@ PANEL = """
 <div id="approve" class="hidden"><p>Otwórz Allegro i zatwierdź dostęp dla VoltigoSystem:</p>
 <a class="action" id="link" target="_blank" rel="noopener noreferrer">Otwórz Allegro</a>
 <p>Kod:</p><p class="code" id="code"></p><p class="muted" id="progress"></p></div></section>
-<section class="box"><h2>HomeScreen / produkty</h2><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p>
+<section class="box"><h2>HomeScreen / produkty</h2><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
 <section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
 <p class="muted">Import pełnego katalogu, reguły cenowe, automatyzacja ofert i zamówień to osobne etapy. Nic nie jest publikowane bez sprawdzenia konfiguracji.</p></section>
@@ -278,3 +278,8 @@ def feed_preview():
                        note="To tylko podgląd danych. Nie uruchomiono publikowania ofert.")
     except (requests.RequestException, UnicodeError, csv.Error):
         return jsonify(error="Nie udało się pobrać danych HomeScreen"), 502
+
+
+# HomeScreen CSV: pełny import, lokalna baza produktów i synchronizacja okresowa.
+from catalog import register_catalog
+register_catalog(app, protected)
