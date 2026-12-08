@@ -1,0 +1,419 @@
+"""HomeScreen B2B Orders API bridge for paid Allegro Voltigo orders.
+
+API contract: https://b2b.homescreen.pl/openapi.json (v1.2.0)
+Production: https://presta-b2b.homescreen.pl/api_order_create.php
+
+No order submission before B2B API key, invoice identity, completed data
+processing agreement and express supplier-label delivery configuration.
+Never blindly retry order creation after ambiguous network failures.
+"""
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from flask import jsonify, render_template_string, request
+from catalog import db
+from saleplan import allegro_get, decimal_value
+
+DATA = Path(os.getenv("DATA_DIR", "/data"))
+SETTINGS_FILE = DATA / "homescreen_settings.json"
+ENDPOINT = "https://presta-b2b.homescreen.pl/api_order_create.php"
+POLL = max(90, int(os.getenv("HS_ORDER_SYNC_SECONDS", "120")))
+THREAD = threading.Lock()
+STATE = {"running": False, "latest": "uruchamiam", "last_checked": None}
+
+PAGE = r'''<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voltigo — automatyzacja HomeScreen</title>
+<style>body{background:#0d1624;color:#eef6ff;font:16px system-ui;margin:0;padding:16px}
+main{max-width:780px;margin:auto}h1{font-size:29px}h2{font-size:20px}
+section{padding:18px;margin:12px 0;background:#19283b;border:1px solid #33506b;border-radius:14px}
+label{display:block;color:#abc2d7;margin:12px 0 5px}input{width:100%;padding:12px;border-radius:8px;font-size:16px;box-sizing:border-box}
+input[type=checkbox]{width:auto;margin:8px 8px 0 0}.muted{color:#abc2d7}button{border:0;background:#f47a19;border-radius:10px;padding:12px 16px;color:white;font-size:16px;font-weight:bold}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:#0e1929;padding:12px;border-radius:10px}
+a{color:#9edbff}.ok{color:#77f2ae}.warn{color:#fbd190}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:550px){.two{grid-template-columns:1fr}}
+</style></head><body><main><p><a href="/">← Panel Voltigo</a></p><h1>HomeScreen — automatyczne zamówienia</h1>
+<p class="muted">Allegro → kontrola opłaconego zamówienia → walidacja ceny i stanu w HomeScreen → zlecenie dostawy klientowi</p>
+<section><h2>Stan połączenia</h2><p id="status">Sprawdzam...</p><pre id="stats"></pre></section>
+<section><h2>Klucz API hurtowni</h2>
+<p class="muted">Wygeneruj klucz w panelu B2B HomeScreen. Trafia bezpośrednio do Twojego prywatnego serwera Railway, nie do GitHub.</p>
+<label>Klucz HomeScreen Orders API</label><input id="key" type="password" placeholder="Wklej klucz API; zostaw puste, jeśli już zapisany" autocomplete="off">
+<h2>Dane Twojej firmy do faktury hurtowni</h2>
+<div class="two"><div><label>Imię</label><input id="firstname" autocomplete="given-name"></div>
+<div><label>Nazwisko</label><input id="lastname" autocomplete="family-name"></div></div>
+<label>Firma</label><input id="company">
+<label>NIP (z kodem PL lub bez)</label><input id="vat_number">
+<label>Ulica i numer</label><input id="address1">
+<div class="two"><div><label>Kod pocztowy</label><input id="postcode"></div>
+<div><label>Miasto</label><input id="city"></div></div>
+<label>Telefon (opcjonalnie)</label><input id="phone" type="tel">
+<p><label><input id="gdpr" type="checkbox">Potwierdzam podpisaną umowę powierzenia danych z HomeScreen (RODO).</label></p>
+<p><label><input id="supplier_carrier" type="checkbox">HomeScreen ma wysyłać na swojej etykiecie, zgodnie z uzgodnionymi stawkami i metodami przewozu.</label></p>
+<p><label><input id="auto_send" type="checkbox">Włącz automatyczne składanie opłaconych zamówień po walidacji ceny, dostawy i stanów.</label></p>
+<button onclick="save()">Zapisz i połącz HomeScreen</button><p id="message" class="warn"></p>
+</section>
+<section><h2>Zamówienia</h2><p class="muted">System nie wysyła danych klientów do HomeScreen bez poprawnej konfiguracji. Nie ponawia automatycznie niepewnych zakupów.</p><pre id="orders"></pre>
+</section></main>
+<script>
+const el=(x)=>document.getElementById(x);
+async function req(path,method='GET',body){const r=await fetch(path,{method,headers:{"X-Requested-With":"Voltigo","Content-Type":"application/json","Accept":"application/json"},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok)throw Error(d.error||"HTTP "+r.status);return d}
+async function status(){try{const d=await req('/api/homescreen/status');el('status').textContent=d.configured?'Klucz API zapisany':'Klucz API jeszcze niepołączony';
+el('stats').textContent=JSON.stringify(d.stats,null,2);el('orders').textContent=JSON.stringify(d.orders,null,2);
+if(!window.filled){for(const [k,v] of Object.entries(d.settings||{})){const item=el(k);if(item){if(item.type==='checkbox')item.checked=!!v;else item.value=v||''}}window.filled=true}
+}catch(e){el('status').textContent=e.message}}
+async function save(){try{const vals={};for(const k of ['key','company','firstname','lastname','vat_number','address1','postcode','city','phone'])vals[k]=el(k).value.trim();
+for(const k of ['gdpr','supplier_carrier','auto_send'])vals[k]=el(k).checked;
+const out=await req('/api/homescreen/settings','POST',vals);
+el('key').value='';el('message').textContent=out.message;await status();
+}catch(e){el('message').textContent=e.message}}
+status();setInterval(status,20000)
+</script></body></html>'''
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_cfg():
+    try:
+        if SETTINGS_FILE.exists():
+            return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_cfg(data):
+    DATA.mkdir(parents=True, exist_ok=True)
+    file_tmp = SETTINGS_FILE.with_suffix(".tmp")
+    descriptor = os.open(file_tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False)
+    os.replace(file_tmp, SETTINGS_FILE)
+    os.chmod(SETTINGS_FILE, 0o600)
+
+
+def api_key(cfg):
+    return cfg.get("key") or os.getenv("HOMESCREEN_API_KEY", "")
+
+
+def ready(cfg):
+    address = cfg.get("invoice") or {}
+    fields = ("firstname", "lastname", "address1", "postcode", "city", "vat_number")
+    return (bool(api_key(cfg)) and bool(cfg.get("gdpr"))
+            and bool(cfg.get("supplier_carrier")) and bool(cfg.get("auto_send"))
+            and all(address.get(k) for k in fields))
+
+
+def init(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS hs_order_bridge (
+        allegro_id TEXT PRIMARY KEY, status TEXT NOT NULL,
+        supplier_reference TEXT, supplier_order_id TEXT, reason TEXT,
+        checked_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+    )""")
+    conn.commit()
+
+
+def setjob(conn, order_id, status, reason="", supplier_ref="", supplier_id=""):
+    conn.execute(
+        """INSERT INTO hs_order_bridge(allegro_id,status,supplier_reference,supplier_order_id,reason,checked_at,attempts)
+           VALUES(?,?,?,?,?,?,1) ON CONFLICT(allegro_id) DO UPDATE SET
+           status=excluded.status, supplier_reference=CASE WHEN excluded.supplier_reference!=''
+               THEN excluded.supplier_reference ELSE hs_order_bridge.supplier_reference END,
+           supplier_order_id=CASE WHEN excluded.supplier_order_id!=''
+               THEN excluded.supplier_order_id ELSE hs_order_bridge.supplier_order_id END,
+           reason=excluded.reason,checked_at=excluded.checked_at,
+           attempts=hs_order_bridge.attempts+1""",
+        (order_id, status, supplier_ref, supplier_id, reason[:180], now()))
+    conn.commit()
+
+
+def to_address(raw):
+    if not isinstance(raw, dict):
+        return None
+    firstname = str(raw.get("firstName") or raw.get("firstname") or "").strip()
+    lastname = str(raw.get("lastName") or raw.get("lastname") or "").strip()
+    street = str(raw.get("street") or raw.get("address1") or "").strip()
+    code = str(raw.get("zipCode") or raw.get("postcode") or "").strip()
+    city = str(raw.get("city") or "").strip()
+    country = str(raw.get("countryCode") or raw.get("country") or "PL").upper().strip()
+    if not all((firstname, lastname, street, code, city)) or country != "PL":
+        return None
+    address = {"firstname": firstname[:64], "lastname": lastname[:64],
+               "address1": street[:128], "postcode": code[:12],
+               "city": city[:64], "country": country}
+    phone = str(raw.get("phoneNumber") or raw.get("phone") or "").strip()
+    if phone:
+        address["phone"] = phone[:32]
+    return address
+
+
+def supplier_request(key, payload):
+    if not key:
+        raise RuntimeError("Brak klucza API HomeScreen")
+    r = requests.post(
+        ENDPOINT, json=payload,
+        headers={"X-API-Key": key, "Content-Type": "application/json",
+                 "Accept": "application/json", "User-Agent": "Voltigo/1.0"},
+        timeout=(12, 45)
+    )
+    try:
+        response = r.json()
+    except ValueError:
+        response = {}
+    return r.status_code, response
+
+
+def prepare_order(token, order_id, cfg):
+    code, order = allegro_get(token, "/order/checkout-forms/" + order_id)
+    if code != 200:
+        return None, "Allegro HTTP " + str(code)
+    if order.get("status") != "READY_FOR_PROCESSING":
+        return None, "Zamówienie nie jest opłacone lub anulowane"
+    if (order.get("fulfillment") or {}).get("status") in ("CANCELLED", "RETURNED", "SENT"):
+        return None, "Zamówienie anulowane lub już wysłane"
+    delivery = order.get("delivery") or {}
+    if delivery.get("pickupPoint"):
+        return None, "Punkt odbioru wymaga etykiety przewoźnika Allegro"
+    address = to_address(delivery.get("address"))
+    if not address:
+        return None, "Brak kompletnego adresu dostawy"
+    items = order.get("lineItems") or []
+    if not items or len(items) > 100:
+        return None, "Niepoprawna liczba pozycji w zamówieniu"
+    ids = [str((x.get("offer") or {}).get("id") or "") for x in items]
+    if not all(ids):
+        return None, "Brak identyfikatora oferty"
+    with db() as c:
+        sql = "SELECT sku,offer_id FROM allegro_queue WHERE offer_id IN (" + ",".join("?" for _ in ids) + ")"
+        matched = c.execute(sql, tuple(ids)).fetchall()
+    id_to_sku = {x["offer_id"]: x["sku"] for x in matched}
+    if any(v not in id_to_sku for v in ids):
+        return None, "Zamówienie zawiera ofertę spoza Voltigo — wymaga obsługi ręcznej"
+    products = []
+    for item in items:
+        offer_id = str((item.get("offer") or {}).get("id") or "")
+        qty = int(item.get("quantity") or 0)
+        if qty < 1:
+            return None, "Niepoprawna ilość produktu"
+        products.append({"sku": id_to_sku[offer_id], "quantity": qty})
+    invoice = cfg.get("invoice") or {}
+    invoice_address = {"firstname": invoice["firstname"],
+                       "lastname": invoice["lastname"], "address1": invoice["address1"],
+                       "postcode": invoice["postcode"], "city": invoice["city"],
+                       "country": "PL", "vat_number": invoice["vat_number"]}
+    if invoice.get("company"):
+        invoice_address["company"] = invoice["company"]
+    if invoice.get("phone"):
+        invoice_address["phone"] = invoice["phone"]
+    payload = {"validate_only": True, "products": products,
+               "shipping_address": address, "invoice_address": invoice_address}
+    gross = decimal_value(((order.get("summary") or {}).get("totalToPay") or {}).get("amount"))
+    return {"body": payload, "revenue_gross": gross}, ""
+
+
+def validate_profit(order_data, response):
+    if not response.get("valid", False):
+        return False, "HomeScreen: brak towaru lub błędna walidacja"
+    summary = response.get("summary") or {}
+    if str(summary.get("currency", "PLN")).upper() != "PLN":
+        return False, "Nieobsługiwana waluta HomeScreen"
+    wholesale_net = decimal_value(summary.get("total_tax_excl"))
+    gross = order_data["revenue_gross"]
+    if wholesale_net is None or gross is None:
+        return False, "Brak pełnych kwot do kontroli zysku"
+    profit = gross / Decimal("1.23") - wholesale_net - gross * Decimal("0.25") - Decimal("8.00")
+    threshold = max(Decimal("10.00"), wholesale_net * Decimal("0.20"))
+    if profit < threshold:
+        return False, "Niewystarczająca marża po cenie HomeScreen i kosztach Allegro"
+    return True, ""
+
+
+def bridge_one(token, order_id, cfg):
+    if not ready(cfg):
+        return "not_configured"
+    order_data, error = prepare_order(token, order_id, cfg)
+    if error:
+        with db() as c:
+            setjob(c, order_id, "manual", error)
+        return "manual"
+
+    key = api_key(cfg)
+    try:
+        code, validation = supplier_request(key, order_data["body"])
+    except requests.RequestException:
+        with db() as c:
+            setjob(c, order_id, "retry_validation", "Błąd połączenia w walidacji")
+        return "retry_validation"
+
+    if code != 200:
+        with db() as c:
+            setjob(c, order_id, "manual", "Błąd walidacji HomeScreen HTTP " + str(code))
+        return "manual"
+    valid, reason = validate_profit(order_data, validation)
+    if not valid:
+        with db() as c:
+            setjob(c, order_id, "manual", reason)
+        return "manual"
+
+    # No retry after this commit — server crash or timeout may mean supplier
+    # already created the order. Reconciliation must precede retry.
+    with db() as c:
+        setjob(c, order_id, "submitting", "Wysłano zapytanie do HomeScreen")
+    order_data["body"]["validate_only"] = False
+    try:
+        code, result = supplier_request(key, order_data["body"])
+    except requests.RequestException:
+        with db() as c:
+            setjob(c, order_id, "uncertain", "Niepewne potwierdzenie — sprawdź w HomeScreen")
+        return "uncertain"
+    if code not in (200, 201) or not result.get("success"):
+        with db() as c:
+            setjob(c, order_id, "manual", "HomeScreen odrzucił zamówienie HTTP " + str(code))
+        return "manual"
+    placed = result.get("order") or {}
+    supplier_ref = str(placed.get("reference") or "")
+    supplier_id = str(placed.get("id") or "")
+    if not supplier_ref and not supplier_id:
+        with db() as c:
+            setjob(c, order_id, "uncertain", "Brak numeru zamówienia HomeScreen")
+        return "uncertain"
+    with db() as c:
+        setjob(c, order_id, "submitted", "Przekazano do HomeScreen", supplier_ref, supplier_id)
+    print("VOLTIGO_HS_BRIDGE SUBMITTED", json.dumps({
+        "allegro_id": order_id, "hs_reference": supplier_ref
+    }), flush=True)
+    return "submitted"
+
+
+def loop(valid_token):
+    with THREAD:
+        STATE["running"] = True
+    print("VOLTIGO_HS_BRIDGE START", flush=True)
+    time.sleep(8)
+    while True:
+        try:
+            cfg = load_cfg()
+            if not ready(cfg):
+                with THREAD:
+                    STATE["latest"] = "Oczekiwanie na klucz API, dane firmy, RODO i wybór dostawy"
+                time.sleep(POLL)
+                continue
+            token = valid_token()
+            if not token:
+                with THREAD:
+                    STATE["latest"] = "Allegro: brak autoryzacji"
+                time.sleep(POLL)
+                continue
+            with db() as c:
+                init(c)
+                entries = c.execute(
+                    """SELECT o.id FROM voltigo_orders o
+                       LEFT JOIN hs_order_bridge h ON h.allegro_id=o.id
+                       WHERE h.allegro_id IS NULL OR h.status='retry_validation'
+                       ORDER BY o.updated_at ASC LIMIT 20"""
+                ).fetchall()
+            count = 0
+            for row in entries:
+                oid = row["id"]
+                try:
+                    state = bridge_one(token, oid, cfg)
+                except (ValueError, KeyError, TypeError, requests.RequestException) as exc:
+                    with db() as c:
+                        setjob(c, oid, "manual", "Błąd dopasowania zamówienia; sprawdź w panelu")
+                    print("VOLTIGO_HS_BRIDGE ERROR", type(exc).__name__, flush=True)
+                    state = "manual"
+                count += 1
+                time.sleep(2)
+            with THREAD:
+                STATE["last_checked"] = now()
+                STATE["latest"] = "Weryfikacja zamówień: " + str(count) + " pozycji"
+            time.sleep(POLL)
+        except Exception as exc:
+            with THREAD:
+                STATE["latest"] = "Błąd połączenia; ponawiam odczyt"
+            print("VOLTIGO_HS_BRIDGE RETRY", type(exc).__name__, flush=True)
+            time.sleep(POLL)
+
+
+def register_homescreen(app, protected, valid_token):
+    with db() as conn:
+        init(conn)
+
+    @app.get("/homescreen")
+    @protected
+    def hs_page():
+        return render_template_string(PAGE)
+
+    @app.get("/api/homescreen/status")
+    @protected
+    def hs_status():
+        cfg = load_cfg()
+        invoice = cfg.get("invoice") or {}
+        with db() as conn:
+            init(conn)
+            rows = conn.execute(
+                """SELECT allegro_id,status,supplier_reference,reason,checked_at
+                   FROM hs_order_bridge ORDER BY checked_at DESC LIMIT 20"""
+            ).fetchall()
+            stats = conn.execute(
+                "SELECT status,COUNT(*) AS n FROM hs_order_bridge GROUP BY status"
+            ).fetchall()
+            detected = conn.execute(
+                "SELECT COUNT(*) FROM voltigo_orders"
+            ).fetchone()[0]
+        with THREAD:
+            state = STATE.copy()
+        return jsonify(configured=bool(api_key(cfg)), ready=bool(ready(cfg)),
+                       settings={**{k: invoice.get(k, "") for k in
+                                    ("firstname", "lastname", "company", "vat_number",
+                                     "address1", "postcode", "city", "phone")},
+                                 "gdpr": cfg.get("gdpr", False),
+                                 "supplier_carrier": cfg.get("supplier_carrier", False),
+                                 "auto_send": cfg.get("auto_send", False)},
+                       stats={"paid_orders_detected": detected,
+                              "jobs": {x["status"]: x["n"] for x in stats},
+                              "worker": state},
+                       orders=[dict(x) for x in rows])
+
+    @app.post("/api/homescreen/settings")
+    @protected
+    def hs_settings():
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify(error="Niepoprawny formularz"), 400
+        cfg = load_cfg()
+        if body.get("key"):
+            incoming = str(body["key"]).strip()
+            if len(incoming) < 12 or len(incoming) > 255:
+                return jsonify(error="Niepoprawna długość klucza API HomeScreen"), 400
+            cfg["key"] = incoming
+        invoice = {}
+        for k in ("firstname", "lastname", "company", "vat_number",
+                  "address1", "postcode", "city", "phone"):
+            value = str(body.get(k, "")).strip()
+            invoice[k] = value[:120]
+        cfg["invoice"] = invoice
+        for field in ("gdpr", "supplier_carrier", "auto_send"):
+            cfg[field] = body.get(field) is True
+        save_cfg(cfg)
+        # Re-evaluate only previously blocked configuration, never
+        # uncertain or already submitted supplier orders.
+        with db() as conn:
+            conn.execute(
+                "DELETE FROM hs_order_bridge WHERE status='not_configured'"
+            )
+            conn.commit()
+        return jsonify(ok=True, configured=bool(api_key(cfg)), ready=ready(cfg),
+                       message=("Połączenie skonfigurowane. Sprawdzanie płatnych zamówień włączone."
+                                if ready(cfg) else
+                                "Ustawienia zapisane. Uzupełnij brakujące warunki, aby uruchomić zamówienia."))
+
+    threading.Thread(target=loop, args=(valid_token,),
+                     daemon=True, name="homescreen-supplier-orders").start()
