@@ -102,6 +102,7 @@ def import_catalog():
     with STATE_LOCK:
         STATE.update(running=True, processed=0, started=now_iso(), error=None)
     conn = None
+    print("VOLTIGO_CATALOG: START", flush=True)
     try:
         feed = urlparse(FEED_URL)
         if feed.scheme != "https" or feed.hostname != "b2b.homescreen.pl":
@@ -147,6 +148,8 @@ def import_catalog():
                     batch.clear()
                     with STATE_LOCK:
                         STATE["processed"] = count
+                    if count % 5000 == 0:
+                        print("VOLTIGO_CATALOG: IMPORTED", count, flush=True)
             if batch:
                 conn.executemany("INSERT INTO products_import VALUES (?,?,?,?,?,?,?)", batch)
                 conn.commit()
@@ -161,6 +164,7 @@ def import_catalog():
         setmeta(conn, "last_success", now_iso())
         setmeta(conn, "columns", json.dumps(rows.fieldnames, ensure_ascii=False))
         conn.commit()
+        print("VOLTIGO_CATALOG: COMPLETE", count, flush=True)
         with STATE_LOCK:
             STATE["processed"] = count
             STATE["error"] = None
