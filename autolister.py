@@ -71,14 +71,20 @@ def non_blocking_product_search(token, gtin, product_name):
         return None, "wyszukiwanie produktu HTTP " + str(code)
     candidates = body.get("products") or []
     exact = [x for x in candidates if x.get("id") and x.get("name")]
-    if len(exact) != 1:
-        return None, "Brak jednoznacznego dopasowania produktu"
-    named = exact[0]
+    if not exact:
+        return None, "Brak produktu w katalogu Allegro"
     a = re.sub(r"\W+", "", str(product_name).lower())[:100]
-    b = re.sub(r"\W+", "", str(named.get("name", "")).lower())[:100]
-    ratio = SequenceMatcher(None, a, b).ratio()
-    if ratio < 0.58:
+    scored = sorted(
+        ((SequenceMatcher(None, a,
+                         re.sub(r"\W+", "", str(x.get("name", "")).lower())[:100]).ratio(), x)
+         for x in exact),
+        key=lambda pair: pair[0], reverse=True
+    )
+    best_score, named = scored[0]
+    if best_score < 0.60:
         return None, "Nazwa niezgodna z katalogiem Allegro"
+    if len(scored) > 1 and best_score - scored[1][0] < 0.07:
+        return None, "EAN wskazuje kilka podobnych produktów"
     return named["id"], ""
 
 
@@ -229,6 +235,9 @@ def run_worker(valid_token):
 def register_autolister(app, protected, valid_token):
     with db() as c:
         init_queue(c)
+        # Re-evaluate only transient "no match" outcomes after matching improved.
+        c.execute("DELETE FROM allegro_queue WHERE status='blocked' AND reason='Brak jednoznacznego dopasowania produktu'")
+        c.commit()
 
     @app.get("/auto")
     @protected
