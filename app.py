@@ -328,3 +328,8 @@ register_orders(app, protected, valid_token)
 # Aktywne oferty Voltigo: automatyczne odświeżanie stanów i minimalnej ceny.
 from inventory import register_inventory
 register_inventory(valid_token)
+
+
+# Aktywuj tylko oferty zweryfikowane pod kątem marży, dostawy, GTIN i dostępności.
+from autopublish import start as start_autopublish
+start_autopublish(valid_token)
