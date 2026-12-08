@@ -65,7 +65,7 @@ PANEL = """
 <p>Kod:</p><p class="code" id="code"></p><p class="muted" id="progress"></p></div></section>
 <section class="box"><h2>HomeScreen / produkty</h2><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
-<section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
+<section class="box"><h2>Oferty Allegro</h2><p><a class="action" href="/allegro">Przygotowanie i kontrola wystawiania</a></p></section><section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
 <p class="muted">Import pełnego katalogu, reguły cenowe, automatyzacja ofert i zamówień to osobne etapy. Nic nie jest publikowane bez sprawdzenia konfiguracji.</p></section>
 </main><script>
 let timer;
@@ -283,3 +283,8 @@ def feed_preview():
 # HomeScreen CSV: pełny import, lokalna baza produktów i synchronizacja okresowa.
 from catalog import register_catalog
 register_catalog(app, protected)
+
+
+# Sprzedaż: bezpieczne szkice testowe i walidacja ofert.
+from saleplan import register_sales
+register_sales(app, protected, valid_token)
