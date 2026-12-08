@@ -135,10 +135,10 @@ def import_catalog():
                     continue
                 count += 1
                 rec = {str(k): str(v) if v is not None else "" for k, v in row.items() if k is not None}
-                sku = pick(rec, "sku", "symbol", "kod", "kod produktu", "kod_towaru", "indeks", "product_id", "id")
+                sku = pick(rec, "sku", "symbol", "kod", "kod produktu", "kod_towaru", "indeks", "product_id", "id", "reference")
                 ean = pick(rec, "ean", "ean13", "barcode", "kod_ean", "gtin")
                 name = pick(rec, "nazwa", "nazwa produktu", "nazwa_towaru", "name", "product_name", "title")
-                price = pick(rec, "cena netto", "cena_netto", "cena", "price", "price_net", "net_price", "price_pln")
+                price = pick(rec, "cena netto", "cena_netto", "cena", "price", "price_net", "net_price", "price_pln", "wholesale_price")
                 quantity = pick(rec, "stan", "stan magazynowy", "ilosc", "ilość", "stock", "quantity", "qty", "available")
                 raw = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), level=3)
                 batch.append((count, sku, ean, name, price, quantity, raw))
@@ -278,3 +278,14 @@ def register_catalog(app, protected):
 
     thread = threading.Thread(target=scheduler, name="voltigo-catalog-scheduler", daemon=True)
     thread.start()
+
+    @app.get("/api/catalog/field-samples")
+    @protected
+    def catalog_field_samples():
+        with db() as c:
+            rows = c.execute("SELECT payload FROM products ORDER BY ordinal LIMIT 3").fetchall()
+        def subset(raw):
+            p = json.loads(zlib.decompress(raw).decode("utf-8"))
+            keys = ("reference","ean13","name","wholesale_price","srp","quantity","categories_names","manufacturer_name","mpn","weight","images","description_short")
+            return {k: (str(p.get(k,""))[:280] if k != "images" else str(p.get(k,""))[:140]) for k in keys}
+        return jsonify(samples=[subset(row["payload"]) for row in rows])
