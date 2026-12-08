@@ -1,0 +1,252 @@
+"""Voltigo automated HomeScreen-to-Allegro listing queue.
+
+Prepare real Allegro drafts from in-stock HomeScreen products; avoid duplicate
+external IDs and respect API throttling. Publication to ACTIVE must pass a
+separate verified profitability and fulfilment gate.
+"""
+import json
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from decimal import Decimal
+import re
+import requests
+from flask import jsonify, render_template_string
+
+from catalog import db, meta, setmeta
+from saleplan import API, ACCEPT, valid_gtin, decimal_value, stock_value, simulated_price, allegro_get
+
+RUN = os.getenv("VOLTIGO_AUTO_DRAFTS", "0") == "1"
+MAX_DRAFTS = max(1, min(19000, int(os.getenv("VOLTIGO_AUTO_DRAFT_LIMIT", "100"))))
+DELAY_SECONDS = max(1, min(30, int(os.getenv("VOLTIGO_AUTO_DRAFT_DELAY_SECONDS", "3"))))
+SHIPPING_ID = os.getenv("ALLEGRO_SHIPPING_RATE_ID", "").strip()
+RETURN_ID = os.getenv("ALLEGRO_RETURN_POLICY_ID", "").strip()
+COMPLAINT_ID = os.getenv("ALLEGRO_COMPLAINT_POLICY_ID", "").strip()
+WORKER_LOCK = threading.Lock()
+COUNTERS = {"active": False, "latest": "", "total_requests": 0}
+TEMPLATE = '''<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Voltigo — automatyzacja Allegro</title>
+<style>body{background:#0d1624;color:#edf6ff;font:16px system-ui;margin:0;padding:16px}main{max-width:760px;margin:auto}h1{font-size:29px}
+section{padding:18px;margin:12px 0;background:#19283b;border:1px solid #33506b;border-radius:14px}.muted{color:#abc2d7}.big{font-size:28px;font-weight:800}
+button{border:0;background:#f47a19;border-radius:10px;padding:12px 16px;color:white;font-size:16px;font-weight:bold}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:400px;overflow:auto;background:#0b1524;border-radius:12px;padding:14px}
+a{color:#9edbff}</style></head><body><main><p><a href="/">← Panel Voltigo</a></p><h1>Automatyczne oferty Allegro</h1>
+<section><div class="big" id="done">—</div><p>Produkty przetworzone przez kolejkę</p><p id="stat"></p></section>
+<section><p class="muted">Tryb bezpieczny: szkice INACTIVE. Przygotowuje oferty z istniejącymi cennikami i regulaminami, bez dublowania SKU.</p>
+<pre id="details">Sprawdzam...</pre></section></main>
+<script>async function refresh(){try{const r=await fetch('/api/auto/status');const d=await r.json();document.getElementById('done').textContent=(d.stats?.total||0).toLocaleString('pl-PL');document.getElementById('stat').textContent='Przygotowane: '+(d.stats?.draft||0)+' | Poprawne: '+(d.stats?.ready||0)+' | Problemy: '+(d.stats?.blocked||0)+' | Aktywna kolejka: '+(d.worker_active?'tak':'nie');document.getElementById('details').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('details').textContent=e.message}}
+refresh();setInterval(refresh,5000);</script></body></html>'''
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def init_queue(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS allegro_queue (
+       sku TEXT PRIMARY KEY NOT NULL, offer_id TEXT, status TEXT NOT NULL,
+       price_gross TEXT, reason TEXT, updated_at TEXT, attempted_count INTEGER NOT NULL DEFAULT 0
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_allegro_queue_state ON allegro_queue(status)")
+    conn.commit()
+
+
+def set_status(conn, sku, status, offer_id="", price="", reason=""):
+    conn.execute("""INSERT INTO allegro_queue(sku,offer_id,status,price_gross,reason,updated_at,attempted_count)
+        VALUES(?,?,?,?,?,?,1) ON CONFLICT(sku) DO UPDATE SET offer_id=excluded.offer_id,
+        status=excluded.status, price_gross=excluded.price_gross,reason=excluded.reason,
+        updated_at=excluded.updated_at,attempted_count=allegro_queue.attempted_count+1""",
+        (sku, offer_id, status, price, str(reason)[:180], now_iso()))
+    conn.commit()
+
+
+def non_blocking_product_search(token, gtin, product_name):
+    code, body = allegro_get(token, "/sale/products",
+                             {"phrase": gtin, "mode": "GTIN", "language": "pl-PL"})
+    if code == 429:
+        raise requests.HTTPError("Allegro limit 429")
+    if code != 200:
+        return None, "wyszukiwanie produktu HTTP " + str(code)
+    candidates = body.get("products") or []
+    exact = [x for x in candidates if x.get("id") and x.get("name")]
+    if len(exact) != 1:
+        return None, "Brak jednoznacznego dopasowania produktu"
+    named = exact[0]
+    a = re.sub(r"\W+", "", str(product_name).lower())[:100]
+    b = re.sub(r"\W+", "", str(named.get("name", "")).lower())[:100]
+    ratio = SequenceMatcher(None, a, b).ratio()
+    if ratio < 0.58:
+        return None, "Nazwa niezgodna z katalogiem Allegro"
+    return named["id"], ""
+
+
+def get_existing_offer(token, sku):
+    code, body = allegro_get(token, "/sale/offers", {"external.id": sku, "limit": 1})
+    if code == 429:
+        raise requests.HTTPError("Allegro limit 429")
+    if code != 200:
+        raise requests.HTTPError("Błąd wyszukiwania duplikatów " + str(code))
+    offers = body.get("offers") or []
+    for offer in offers:
+        if ((offer.get("external") or {}).get("id")) == sku:
+            return str(offer.get("id")), str((offer.get("publication") or {}).get("status") or "EXISTS")
+    return None, None
+
+
+def try_draft(token, product):
+    sku = str(product["sku"] or "").strip()
+    if not sku:
+        return "blocked", "", "", "Brak kodu SKU"
+    if not valid_gtin(product["ean"]):
+        return "blocked", "", "", "Brak poprawnego EAN"
+    cost = decimal_value(product["price"])
+    if cost is None:
+        return "blocked", "", "", "Nieprawidłowa cena hurtowa"
+    qty = stock_value(product["quantity"])
+    if qty < 2:
+        return "blocked", "", "", "Stan poniżej 2 sztuk"
+    title = str(product["name"] or "").strip()
+    if not title:
+        return "blocked", "", "", "Brak nazwy"
+    price = simulated_price(cost)
+    if not price:
+        return "blocked", "", "", "Cena sprzedaży niemożliwa do obliczenia"
+
+    existing, current = get_existing_offer(token, sku)
+    if existing:
+        return "existing", existing, price, current
+
+    product_id, error = non_blocking_product_search(token, str(product["ean"]).strip(), title)
+    if not product_id:
+        return "blocked", "", price, error
+
+    body = {
+        "productSet": [{"product": {"id": product_id}}],
+        "name": title[:75],
+        "sellingMode": {"price": {"amount": price, "currency": "PLN"}},
+        "stock": {"available": min(10, qty - 1)},
+        "publication": {"status": "INACTIVE"},
+        "external": {"id": sku[:100]},
+        "delivery": {"shippingRates": {"id": SHIPPING_ID}},
+        "afterSalesServices": {
+            "returnPolicy": {"id": RETURN_ID},
+            "impliedWarranty": {"id": COMPLAINT_ID}
+        }
+    }
+    res = requests.post(API + "/sale/product-offers", json=body,
+                        headers={"Authorization": f"Bearer {token}",
+                                 "Accept": ACCEPT, "Content-Type": ACCEPT,
+                                 "User-Agent": "VoltigoAutomatic/1.0"}, timeout=30)
+    if res.status_code == 429 or res.status_code >= 500:
+        raise requests.HTTPError("Allegro chwilowo niedostępne " + str(res.status_code))
+    try:
+        answer = res.json()
+    except ValueError:
+        answer = {}
+    if res.status_code not in (200, 201, 202) or not answer.get("id"):
+        return "blocked", "", price, "Oferta odrzucona: " + str(res.status_code) + " " + str((answer.get("errors") or [])[:1])[:100]
+    offer_id = str(answer["id"])
+    val = (answer.get("validation") or {}).get("errors") or []
+    return ("draft" if val else "ready"), offer_id, price, (val[0].get("userMessage") if val else "")
+
+
+def current_stats(conn):
+    rows = conn.execute("SELECT status,COUNT(*) AS n FROM allegro_queue GROUP BY status").fetchall()
+    counts = {x["status"]: x["n"] for x in rows}
+    return {**counts, "total": sum(counts.values()), "draft_count": counts.get("ready", 0) + counts.get("draft", 0),
+            "blocked": counts.get("blocked", 0)}
+
+
+def run_worker(valid_token):
+    with WORKER_LOCK:
+        COUNTERS["active"] = True
+    print("VOLTIGO_BATCH: START limit=" + str(MAX_DRAFTS), flush=True)
+    idle_cycles = 0
+    try:
+        while True:
+            if not all((SHIPPING_ID, RETURN_ID, COMPLAINT_ID)):
+                print("VOLTIGO_BATCH: MISSING_SELLER_POLICIES", flush=True)
+                break
+            with db() as c:
+                init_queue(c)
+                stats = current_stats(c)
+                if stats["draft_count"] >= MAX_DRAFTS:
+                    print("VOLTIGO_BATCH: DRAFT_LIMIT", stats["draft_count"], flush=True)
+                    break
+                candidates = c.execute(
+                    """SELECT p.sku,p.ean,p.name,p.price,p.quantity
+                       FROM products p LEFT JOIN allegro_queue q ON q.sku=p.sku
+                       WHERE p.sku IS NOT NULL AND p.sku!=''
+                       AND q.sku IS NULL
+                       ORDER BY p.ordinal LIMIT 30""").fetchall()
+            if not candidates:
+                print("VOLTIGO_BATCH: COMPLETE_NO_NEW_PRODUCTS", flush=True)
+                break
+            token = valid_token()
+            if not token:
+                print("VOLTIGO_BATCH: NEEDS_ALLEGRO_AUTH", flush=True)
+                break
+            progressed = 0
+            for product in candidates:
+                try:
+                    state, offer_id, gross, message = try_draft(token, product)
+                    with db() as c:
+                        init_queue(c)
+                        set_status(c, product["sku"], state, offer_id, gross, message)
+                    with WORKER_LOCK:
+                        COUNTERS["latest"] = product["sku"] + ": " + state
+                        COUNTERS["total_requests"] += 1
+                    progressed += 1
+                    if state in ("ready", "draft", "existing"):
+                        print("VOLTIGO_BATCH: CREATED", json.dumps({
+                            "sku": product["sku"], "status": state,
+                            "offer_id": offer_id}, ensure_ascii=False), flush=True)
+                    elif progressed <= 3:
+                        print("VOLTIGO_BATCH: BLOCKED", json.dumps({
+                            "sku": product["sku"], "reason": message}, ensure_ascii=False), flush=True)
+                    time.sleep(DELAY_SECONDS)
+                except (requests.RequestException, sqlite3.Error) as exc:
+                    print("VOLTIGO_BATCH: PAUSE " + str(exc)[:110], flush=True)
+                    time.sleep(60)
+                    break
+            if progressed == 0:
+                idle_cycles += 1
+                if idle_cycles >= 5:
+                    break
+            else:
+                idle_cycles = 0
+            time.sleep(5)
+    except Exception as exc:
+        print("VOLTIGO_BATCH: UNEXPECTED " + str(exc)[:200], flush=True)
+    finally:
+        with WORKER_LOCK:
+            COUNTERS["active"] = False
+        print("VOLTIGO_BATCH: STOP", flush=True)
+
+
+def register_autolister(app, protected, valid_token):
+    with db() as c:
+        init_queue(c)
+
+    @app.get("/auto")
+    @protected
+    def auto_page():
+        return render_template_string(TEMPLATE)
+
+    @app.get("/api/auto/status")
+    @protected
+    def auto_status():
+        with db() as c:
+            stats = current_stats(c)
+            latest = c.execute("""SELECT sku,status,offer_id,reason,updated_at
+                                     FROM allegro_queue ORDER BY updated_at DESC LIMIT 10""").fetchall()
+        with WORKER_LOCK:
+            worker_state = COUNTERS.copy()
+        return jsonify(stats=stats, latest=[dict(x) for x in latest], worker_active=worker_state["active"],
+                       limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS)
+
+    if RUN:
+        threading.Thread(target=run_worker, args=(valid_token,),
+                         daemon=True, name="voltigo-automatic-drafts").start()
