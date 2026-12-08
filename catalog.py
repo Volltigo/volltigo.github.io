@@ -223,10 +223,39 @@ def scheduler():
         time.sleep(120)
 
 
+def repair_catalog_fields():
+    """Backfill mappings from already downloaded raw supplier JSON rows.
+    Changes only local SQLite columns. Safe to repeat on every restart.
+    """
+    repaired = 0
+    with db() as c:
+        cursor = c.execute(
+            "SELECT ordinal,payload,sku,price FROM products WHERE sku='' OR price=''")
+        while True:
+            batch = cursor.fetchmany(500)
+            if not batch:
+                break
+            updates = []
+            for row in batch:
+                try:
+                    p = json.loads(zlib.decompress(row["payload"]).decode("utf-8"))
+                    sku = row["sku"] or str(p.get("reference", "")).strip()
+                    price = row["price"] or str(p.get("wholesale_price", "")).strip()
+                    updates.append((sku[:255], price[:255], row["ordinal"]))
+                except (ValueError, KeyError, TypeError, zlib.error):
+                    continue
+            if updates:
+                c.executemany("UPDATE products SET sku=?,price=? WHERE ordinal=?", updates)
+                repaired += len(updates)
+        c.commit()
+    print("VOLTIGO_CATALOG_REPAIRED", repaired, flush=True)
+
+
 def register_catalog(app, protected):
     # This file is imported once in the Waitress process (single process).
     initial = db()
     initial.close()
+    repair_catalog_fields()
 
     @app.get("/catalog")
     @protected
