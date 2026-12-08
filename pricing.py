@@ -25,10 +25,13 @@ def config_decimal(name, default):
     return value
 
 
-TARGET_MARGIN = config_decimal("VOLTIGO_TARGET_MARGIN", "0.30")
+TARGET_MARGIN = config_decimal("VOLTIGO_TARGET_MARGIN", "0.60")
 PURCHASE_VAT_FACTOR = config_decimal("VOLTIGO_PURCHASE_VAT_FACTOR", "1.23")
 SALE_VAT_FACTOR = config_decimal("VOLTIGO_SALE_VAT_FACTOR", "1")
 ESTIMATED_FEE_RATE = config_decimal("VOLTIGO_ESTIMATED_FEE_RATE", "0.25")
+# Temporary risk allowance is a budget, NOT a verified HomeScreen courier/packing tariff.
+# User authorized provisional listing while the supplier fee schedule is pending.
+PROVISIONAL_MODE = os.getenv("VOLTIGO_ALLOW_PROVISIONAL_COSTS", "0") == "1"
 
 if not Decimal("0") < TARGET_MARGIN < Decimal("0.80"):
     raise PricingNotReady("Invalid target margin")
@@ -54,8 +57,10 @@ def _verified_cost(name):
 
 
 def fulfillment_cost():
-    # A true zero is permitted only when deliberately configured after
-    # verifying the agreement. No undocumented default 0 or 8 PLN.
+    if PROVISIONAL_MODE:
+        # An explicit conservative reserve for unknown carrier, packing and order
+        # charges. The true amounts MUST be reconciled before promising 60% net.
+        return _verified_cost("VOLTIGO_PROVISIONAL_ORDER_COST_GROSS")
     packing = _verified_cost("VOLTIGO_HOMESCREEN_PACKING_GROSS")
     courier = _verified_cost("VOLTIGO_COURIER_SHIPPING_GROSS")
     supplier_flat = _verified_cost("VOLTIGO_HOMESCREEN_FEE_GROSS")
@@ -64,7 +69,8 @@ def fulfillment_cost():
 
 
 def supplier_fee_rate():
-    rate = _verified_cost("VOLTIGO_HOMESCREEN_FEE_RATE")
+    rate = _verified_cost("VOLTIGO_PROVISIONAL_SUPPLIER_FEE_RATE" if PROVISIONAL_MODE
+                          else "VOLTIGO_HOMESCREEN_FEE_RATE")
     if rate > Decimal("0.50"):
         raise PricingNotReady("Supplier fee rate too large")
     return rate
@@ -76,7 +82,7 @@ def pricing_ready():
         supplier_fee_rate()
     except PricingNotReady as exc:
         return False, str(exc)
-    return True, "verified_cost_inputs_present"
+    return True, "provisional_cost_reserve_active" if PROVISIONAL_MODE else "verified_cost_inputs_present"
 
 
 def round_up(value):
