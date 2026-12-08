@@ -335,6 +335,22 @@ def register_sales(app, protected, valid_token):
                                               for e in errors[:20]], ensure_ascii=False), flush=True)
                         except requests.RequestException:
                             pass
+                token = valid_token()
+                if token:
+                    for label, path, key in [
+                        ("shipping", "/sale/shipping-rates", "shippingRates"),
+                        ("returns", "/after-sales-service-conditions/return-policies", "returnPolicies"),
+                        ("complaints", "/after-sales-service-conditions/implied-warranties", "impliedWarranties")]:
+                        try:
+                            code, data = allegro_get(token, path, {"limit": 50})
+                            items = data.get(key, [])
+                            print("VOLTIGO_POLICY", json.dumps({
+                                "type": label, "http": code, "count": len(items),
+                                "names": [str(p.get("name", ""))[:100] for p in items[:3]],
+                                "ids": [p.get("id") for p in items[:3]]
+                            }, ensure_ascii=False), flush=True)
+                        except requests.RequestException:
+                            print("VOLTIGO_POLICY", label, "NETWORK_ERROR", flush=True)
                 print("VOLTIGO_DRAFT_AUTO",
                       json.dumps({"created": bool(info.get("created")),
                                   "id": info.get("id"),
