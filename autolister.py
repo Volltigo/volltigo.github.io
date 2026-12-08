@@ -232,6 +232,89 @@ def run_worker(valid_token):
         print("VOLTIGO_BATCH: STOP", flush=True)
 
 
+def pilot_fee_check(valid_token):
+    """Check commission and publication validation for one newly drafted offer.
+    Read only; publication is not triggered here.
+    """
+    time.sleep(20)
+    try:
+        token = valid_token()
+        if not token:
+            print("VOLTIGO_PILOT: NO_ALLEGRO_TOKEN", flush=True)
+            return
+        with db() as c:
+            item = c.execute(
+                """SELECT q.sku,q.offer_id,q.price_gross,p.price AS cost_net,p.quantity
+                   FROM allegro_queue q JOIN products p ON p.sku=q.sku
+                   WHERE q.status='ready' AND q.offer_id IS NOT NULL
+                   ORDER BY q.updated_at LIMIT 1""").fetchone()
+        if not item:
+            print("VOLTIGO_PILOT: NO_VALIDATED_DRAFT_YET", flush=True)
+            return
+        code, offer = allegro_get(token, "/sale/product-offers/" + item["offer_id"])
+        if code != 200:
+            print("VOLTIGO_PILOT: OFFER_HTTP", code, flush=True)
+            return
+        errors = ((offer.get("validation") or {}).get("errors") or [])
+        if errors:
+            print("VOLTIGO_PILOT: OFFER_VALIDATION",
+                  json.dumps([str(x.get("code")) for x in errors[:8]]), flush=True)
+            return
+        category = (offer.get("category") or {}).get("id")
+        gross = str(((offer.get("sellingMode") or {}).get("price") or {}).get("amount") or "")
+        if not category or decimal_value(gross) is None:
+            print("VOLTIGO_PILOT: MISSING_CATEGORY_OR_PRICE", flush=True)
+            return
+        fee_request = {
+            "offer": {
+                "category": {"id": category},
+                "parameters": offer.get("parameters") or [],
+                "sellingMode": {
+                    "format": "BUY_NOW",
+                    "price": {"amount": gross, "currency": "PLN"}
+                },
+                "publication": {"status": "ACTIVE"},
+                "promotion": {"emphasized": False, "bold": False,
+                              "highlight": False, "departmentPage": False}
+            }
+        }
+        res = requests.post(API + "/pricing/offer-fee-preview", json=fee_request,
+                            headers={"Authorization": f"Bearer {token}",
+                                     "Accept": ACCEPT, "Content-Type": ACCEPT},
+                            timeout=25)
+        body = res.json() if res.content else {}
+        if res.status_code != 200:
+            print("VOLTIGO_PILOT: FEE_PREVIEW_FAILED",
+                  json.dumps({"http": res.status_code,
+                              "errors": str(body.get("errors", ""))[:350]},
+                             ensure_ascii=False), flush=True)
+            return
+        commissions = body.get("commissions") or []
+        quotes = body.get("quotes") or []
+        total_commission = sum(
+            (decimal_value(x.get("fee", {}).get("amount")) or Decimal(0))
+            for x in commissions)
+        listing_fee = sum(
+            (decimal_value(x.get("fee", {}).get("amount")) or Decimal(0))
+            for x in quotes if x.get("type") == "listingFee")
+        cost = decimal_value(item["cost_net"])
+        gross_d = decimal_value(gross)
+        profit = gross_d / Decimal("1.23") - cost - total_commission - listing_fee - Decimal("8.00")
+        print("VOLTIGO_PILOT: FEE_CHECK",
+              json.dumps({"sku": item["sku"], "offer": item["offer_id"],
+                          "price_gross": gross, "cost_net": str(cost),
+                          "commission": str(total_commission), "listing_fee": str(listing_fee),
+                          "profit_after_buffer": str(profit.quantize(Decimal("0.01"))),
+                          "target_met": profit >= max(Decimal("10.00"), cost * Decimal("0.20"))},
+                         ensure_ascii=False), flush=True)
+        with db() as c:
+            setmeta(c, "pilot_fee_checked_offer", item["offer_id"])
+            setmeta(c, "pilot_fee_profit", str(profit.quantize(Decimal("0.01"))))
+            c.commit()
+    except Exception as exc:
+        print("VOLTIGO_PILOT: ERROR", str(exc)[:180], flush=True)
+
+
 def register_autolister(app, protected, valid_token):
     with db() as c:
         init_queue(c)
@@ -257,5 +340,7 @@ def register_autolister(app, protected, valid_token):
                        limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS)
 
     if RUN:
+        threading.Thread(target=pilot_fee_check, args=(valid_token,),
+                         daemon=True, name="voltigo-pilot-fee-preview").start()
         threading.Thread(target=run_worker, args=(valid_token,),
                          daemon=True, name="voltigo-automatic-drafts").start()
