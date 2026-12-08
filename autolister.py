@@ -206,7 +206,9 @@ def claim_products(max_batch):
                WHERE p.sku IS NOT NULL AND p.sku!=''
                  AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL) >= 1
                  AND (q.sku IS NULL
-                      OR (q.status='blocked' AND q.reason='Stan poniżej 2 sztuk'))
+                      OR (q.status='blocked' AND q.reason='Stan poniżej 2 sztuk')
+                      OR (q.status='retry' AND COALESCE(q.attempted_count,0) < 6
+                          AND (julianday('now') - julianday(q.updated_at))*86400 >= 120))
                GROUP BY p.sku ORDER BY MIN(p.ordinal) LIMIT ?""",
             (max_batch,)).fetchall()
         when = now_iso()
@@ -217,7 +219,8 @@ def claim_products(max_batch):
             [(r["sku"], when) for r in records])
         c.executemany(
             """UPDATE allegro_queue SET status='processing',updated_at=?
-               WHERE sku=? AND status='blocked' AND reason='Stan poniżej 2 sztuk'""",
+               WHERE sku=? AND ((status='blocked' AND reason='Stan poniżej 2 sztuk')
+                                OR status='retry')""",
             [(when, r["sku"]) for r in records])
         c.commit()
         return [dict(r) for r in records]
@@ -251,8 +254,11 @@ def run_worker(valid_token):
                     break
                 products = claim_products(WORKERS * 12)
                 if not products:
-                    print("VOLTIGO_BATCH: COMPLETE_NO_NEW_PRODUCTS", flush=True)
-                    break
+                    # Keep scanning for refreshed HomeScreen stock and retry rows.
+                    # Never create duplicates: each SKU is reserved in SQLite first.
+                    print("VOLTIGO_BATCH: IDLE_RECHECK_IN_180S", flush=True)
+                    time.sleep(180)
+                    continue
                 futures = [pool.submit(process_product, token, p) for p in products]
                 for fut in as_completed(futures):
                     try:
