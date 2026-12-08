@@ -243,6 +243,23 @@ def pilot_fee_check(valid_token):
             print("VOLTIGO_PILOT: NO_ALLEGRO_TOKEN", flush=True)
             return
         with db() as c:
+            prior = c.execute(
+                """SELECT sku,offer_id,status FROM allegro_queue
+                   WHERE status IN ('activating','active')
+                   ORDER BY updated_at DESC LIMIT 1""").fetchone()
+        if prior:
+            code, existing = allegro_get(token, "/sale/product-offers/" + str(prior["offer_id"]))
+            pub = (existing.get("publication") or {}).get("status") if code == 200 else "UNKNOWN"
+            print("VOLTIGO_PILOT: PUBLISHED_STATUS",
+                  json.dumps({"http": code, "offer": prior["offer_id"], "publication": pub},
+                             ensure_ascii=False), flush=True)
+            if pub == "ACTIVE":
+                with db() as c:
+                    set_status(c, prior["sku"], "active", prior["offer_id"], "", "VERIFIED_ACTIVE")
+                    setmeta(c, "pilot_active_offer", prior["offer_id"])
+                    c.commit()
+            return
+        with db() as c:
             item = c.execute(
                 """SELECT q.sku,q.offer_id,q.price_gross,p.price AS cost_net,p.quantity
                    FROM allegro_queue q JOIN products p ON p.sku=q.sku
