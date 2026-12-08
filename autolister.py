@@ -20,7 +20,7 @@ from catalog import db, meta, setmeta
 from saleplan import API, ACCEPT, valid_gtin, decimal_value, stock_value, simulated_price, allegro_get
 
 RUN = os.getenv("VOLTIGO_AUTO_DRAFTS", "0") == "1"
-MAX_DRAFTS = max(1, min(19000, int(os.getenv("VOLTIGO_AUTO_DRAFT_LIMIT", "100"))))
+MAX_DRAFTS = max(1, min(100000, int(os.getenv("VOLTIGO_AUTO_DRAFT_LIMIT", "100"))))
 DELAY_SECONDS = max(1, min(30, int(os.getenv("VOLTIGO_AUTO_DRAFT_DELAY_SECONDS", "3"))))
 SHIPPING_ID = os.getenv("ALLEGRO_SHIPPING_RATE_ID", "").strip()
 RETURN_ID = os.getenv("ALLEGRO_RETURN_POLICY_ID", "").strip()
