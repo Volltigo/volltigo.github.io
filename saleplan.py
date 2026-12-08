@@ -18,9 +18,9 @@ ACCEPT = "application/vnd.allegro.public.v1+json"
 TEST_LOCK = threading.Lock()
 # The source says wholesale_price: treat as supplier NET price for estimates only.
 VAT = Decimal("1.23")
-COMMISSION_RATE = Decimal("0.15")  # illustrative, actual Allegro commissions vary by category
+COMMISSION_RATE = Decimal("0.25")  # illustrative, actual Allegro commissions vary by category
 TARGET_PROFIT_ON_COST = Decimal("0.25")
-OTHER_COST_NET = Decimal("4.00")
+OTHER_COST_NET = Decimal("8.00")
 DEFAULT_LIMIT = 70
 
 PAGE = '''
@@ -106,7 +106,7 @@ def simulated_price(cost):
     denominator = Decimal("1") / VAT - COMMISSION_RATE
     if denominator <= 0:
         return None
-    gross = (cost * (1 + TARGET_PROFIT_ON_COST) + OTHER_COST_NET) / denominator
+    gross = (cost + max(Decimal("10.00"), cost * TARGET_PROFIT_ON_COST) + OTHER_COST_NET) / denominator
     return str(gross.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
