@@ -113,8 +113,8 @@ def try_draft(token, product):
     if cost is None:
         return "blocked", "", "", "Nieprawidłowa cena hurtowa"
     qty = stock_value(product["quantity"])
-    if qty < 2:
-        return "blocked", "", "", "Stan poniżej 2 sztuk"
+    if qty < 1:
+        return "blocked", "", "", "Brak stanu magazynowego"
     title = str(product["name"] or "").strip()
     if not title:
         return "blocked", "", "", "Brak nazwy"
@@ -134,7 +134,7 @@ def try_draft(token, product):
         "productSet": [{"product": {"id": product_id}}],
         "name": title[:75],
         "sellingMode": {"price": {"amount": price, "currency": "PLN"}},
-        "stock": {"available": min(10, qty - 1)},
+        "stock": {"available": min(10, qty)},
         "publication": {"status": "INACTIVE"},
         "external": {"id": sku[:100]},
         "delivery": {"shippingRates": {"id": SHIPPING_ID}},
@@ -203,7 +203,10 @@ def claim_products(max_batch):
             """SELECT p.sku,p.ean,p.name,p.price,p.quantity
                FROM products p
                LEFT JOIN allegro_queue q ON q.sku=p.sku
-               WHERE p.sku IS NOT NULL AND p.sku!='' AND q.sku IS NULL
+               WHERE p.sku IS NOT NULL AND p.sku!=''
+                 AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL) >= 1
+                 AND (q.sku IS NULL
+                      OR (q.status='blocked' AND q.reason='Stan poniżej 2 sztuk'))
                GROUP BY p.sku ORDER BY MIN(p.ordinal) LIMIT ?""",
             (max_batch,)).fetchall()
         when = now_iso()
@@ -212,6 +215,10 @@ def claim_products(max_batch):
                (sku,offer_id,status,price_gross,reason,updated_at,attempted_count)
                VALUES (?, '', 'processing', '', '', ?, 0)""",
             [(r["sku"], when) for r in records])
+        c.executemany(
+            """UPDATE allegro_queue SET status='processing',updated_at=?
+               WHERE sku=? AND status='blocked' AND reason='Stan poniżej 2 sztuk'""",
+            [(when, r["sku"]) for r in records])
         c.commit()
         return [dict(r) for r in records]
 
