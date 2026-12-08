@@ -59,7 +59,8 @@ document.getElementById('draft').textContent=d.test_draft_id?'Szkic Allegro: '+d
 }catch(e){document.getElementById('stat').textContent=e.message}}
 async function check(){const o=document.getElementById('settings');o.textContent='Sprawdzam...';try{o.textContent=JSON.stringify(await api('/api/allegro/account-check'),null,2)}catch(e){o.textContent=e.message}}
 async function draft(){const out=document.getElementById('detail');out.textContent='Weryfikuję produkt i zapisuję szkic INACTIVE...';try{out.textContent=JSON.stringify(await api('/api/allegro/draft-one','POST'),null,2);load()}catch(e){out.textContent=e.message}}
-load();
+async function draftStatus(){try{const d=await api('/api/allegro/draft-status');document.getElementById('detail').textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById('detail').textContent=e.message}}
+load();draftStatus();
 </script></body></html>
 '''
 
@@ -281,6 +282,29 @@ def register_sales(app, protected, valid_token):
                            examples=errors), 409
 
 
+    @app.get("/api/allegro/draft-status")
+    @protected
+    def allegro_draft_status():
+        with db() as c:
+            offer_id = meta(c, "allegro_test_draft_id")
+        if not offer_id:
+            return jsonify(error="Nie ma jeszcze szkicu"), 404
+        token = valid_token()
+        if not token:
+            return jsonify(error="Allegro nie jest połączone"), 409
+        try:
+            code, record = allegro_get(token, "/sale/product-offers/" + offer_id)
+        except requests.RequestException:
+            return jsonify(error="Allegro nie odpowiada"), 502
+        validation = record.get("validation") or {}
+        errors = validation.get("errors", [])
+        warnings = validation.get("warnings", [])
+        return jsonify(id=offer_id, http=code,
+                       publication_status=(record.get("publication") or {}).get("status"),
+                       validation_errors=[{"code": x.get("code"), "message": x.get("userMessage") or x.get("message"),
+                                            "path": x.get("path")} for x in errors][:30],
+                       validation_warnings=[{"code": x.get("code"), "message": x.get("userMessage") or x.get("message")} for x in warnings][:20])
+
     @app.post("/api/allegro/draft-one")
     @protected
     def allegro_draft_one():
@@ -298,6 +322,19 @@ def register_sales(app, protected, valid_token):
                 result = _draft_one_impl()
                 response = result[0] if isinstance(result, tuple) else result
                 info = response.get_json(silent=True) or {}
+                offer_id = info.get("id")
+                if offer_id:
+                    token = valid_token()
+                    if token:
+                        try:
+                            code, offer_data = allegro_get(token, "/sale/product-offers/" + str(offer_id))
+                            errors = (offer_data.get("validation") or {}).get("errors", [])
+                            print("VOLTIGO_DRAFT_VALIDATION",
+                                  json.dumps([{"code": e.get("code"),
+                                               "message": (e.get("userMessage") or e.get("message") or "")[:130]}
+                                              for e in errors[:20]], ensure_ascii=False), flush=True)
+                        except requests.RequestException:
+                            pass
                 print("VOLTIGO_DRAFT_AUTO",
                       json.dumps({"created": bool(info.get("created")),
                                   "id": info.get("id"),
