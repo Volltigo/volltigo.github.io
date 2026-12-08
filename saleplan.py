@@ -12,6 +12,7 @@ import requests
 from flask import jsonify, render_template_string
 
 from catalog import db, meta, setmeta
+from pricing import initial_price
 
 API = "https://api.allegro.pl"
 ACCEPT = "application/vnd.allegro.public.v1+json"
@@ -38,7 +39,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;b
 <p class="muted">Produkty z HomeScreen. Walidacja przed publikacją. Nic nie jest tu automatycznie aktywowane.</p>
 <div class="panel"><div class="stat" id="total">—</div><p>Produkty z hurtowni</p><p id="stat"></p></div>
 <div class="panel"><h2>Symulacja ceny sprzedaży</h2><p class="muted">
-Założenia robocze: hurt netto, VAT 23%, prowizja Allegro 15%, inne koszty netto 4 zł, zysk 25% kosztu netto.
+Wycena wstępna: 30% marży od ceny sprzedaży po kosztach zakupu, logistyki i prowizji. VAT sprzedaży obecnie wyłączony. Dokładna prowizja musi zostać sprawdzona z Allegro przed publikacją.
 Prowizje i koszty trzeba sprawdzić w poszczególnych kategoriach przed sprzedażą.</p>
 <div style="overflow-x:auto"><table><thead><tr><th>SKU</th><th>Nazwa</th><th>Hurt netto</th><th>Stan</th><th>Cena brutto (sym.)</th></tr></thead><tbody id="rows"></tbody></table></div></div>
 <div class="panel"><h2>Allegro — weryfikacja ustawień</h2>
@@ -101,13 +102,14 @@ def valid_gtin(ean):
 
 
 def simulated_price(cost):
-    # Approximation only — VAT treatment, actual commission, shipping, returns,
-    # and supplier prices must be checked before activation.
-    denominator = Decimal("1") / VAT - COMMISSION_RATE
-    if denominator <= 0:
+    # Preliminary floor, not authorization to publish. Per-offer real Allegro
+    # fees and 30% margin are checked in autopublish before activation.
+    if cost is None:
         return None
-    gross = (cost + max(Decimal("10.00"), cost * TARGET_PROFIT_ON_COST) + OTHER_COST_NET) / denominator
-    return str(gross.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    try:
+        return str(initial_price(cost))
+    except (ValueError, ArithmeticError):
+        return None
 
 
 def allegro_get(token, path, params=None):
