@@ -423,6 +423,56 @@ def startup_draft_audit(valid_token):
                                   for e in errors[:6] if isinstance(e, dict)]
             rows.append(info)
         print("VOLTIGO_DRAFT_AUDIT ALLEGRO " + json.dumps(rows), flush=True)
+        with db() as c:
+            coverage_sample = c.execute(
+                """SELECT q.offer_id AS offer_id, q.sku AS sku
+                   FROM allegro_queue q JOIN products p ON p.sku=q.sku
+                   WHERE q.status='draft' AND q.reason LIKE 'Producent odpowiedzialny%'
+                   AND q.offer_id IS NOT NULL AND q.offer_id!=''
+                   AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL)>=1
+                   ORDER BY q.offer_id LIMIT 24"""
+            ).fetchall()
+        counts = {"checked": 0, "producer": 0, "safety": 0, "both": 0,
+                  "non_eu": 0, "unverified": 0}
+        for row in coverage_sample:
+            code, offer = allegro_get(token, "/sale/product-offers/" + str(row["offer_id"]))
+            if code == 429:
+                break
+            if code != 200 or not isinstance(offer, dict):
+                counts["unverified"] += 1
+                continue
+            productset = offer.get("productSet") or []
+            if ((offer.get("publication") or {}).get("status") != "INACTIVE"
+                or ((offer.get("external") or {}).get("id")) != row["sku"]
+                or len(productset) != 1):
+                counts["unverified"] += 1
+                continue
+            pid = str((productset[0].get("product") or {}).get("id") or "")
+            if not re.fullmatch(r"[a-fA-F0-9-]{36}", pid):
+                counts["unverified"] += 1
+                continue
+            code, product = allegro_get(token, "/sale/products/" + pid)
+            if code == 429:
+                break
+            if code != 200 or not isinstance(product, dict) or product.get("id") != pid:
+                counts["unverified"] += 1
+                continue
+            gs = product.get("productSafety") or {}
+            producers = gs.get("responsibleProducers") or []
+            safety = gs.get("safetyInformation") or {}
+            producer = (len(producers) == 1 and bool(producers[0].get("id")))
+            info = bool(safety.get("description") or safety.get("attachments"))
+            counts["checked"] += 1
+            counts["producer"] += int(producer)
+            counts["safety"] += int(info)
+            counts["both"] += int(producer and info)
+            if producer:
+                country = (((producers[0].get("producerData") or {}).get("address") or {})
+                           .get("countryCode") or "")
+                if country and country not in set("AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE".split()):
+                    counts["non_eu"] += 1
+            time.sleep(0.35)
+        print("VOLTIGO_DRAFT_AUDIT GPSR " + json.dumps(counts), flush=True)
     except Exception as exc:
         print("VOLTIGO_DRAFT_AUDIT ERROR " + type(exc).__name__, flush=True)
 
