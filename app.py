@@ -1,5 +1,5 @@
 """Voltigo authenticated control panel for Allegro and HomeScreen integrations.
-All sensitive configuration comes from Railway environment variables.
+All sensitive configuration comes from server environment variables.
 """
 import csv
 import io
@@ -19,17 +19,17 @@ CLIENT_ID = os.getenv("ALLEGRO_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.getenv("ALLEGRO_CLIENT_SECRET", "").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 SESSION_KEY = os.getenv("FLASK_SECRET_KEY", "")
-FEED_URL = os.getenv("HOMESCREEN_CSV_URL", "").strip()
+FEED_URL = (os.getenv("HOMESCREEN_XML_URL", "").strip() or os.getenv("HOMESCREEN_CSV_URL", "").strip())
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 TOKEN_FILE = DATA_DIR / "allegro_tokens.json"
-HEADERS = {"User-Agent": "VoltigoTemporary/1.0"}
+HEADERS = {"User-Agent": "VoltigoProduction/2.0"}
 AUTH_BASE = "https://allegro.pl/auth/oauth"
 API_BASE = "https://api.allegro.pl"
 LOCK = threading.Lock()
 PENDING = None
 
 if not SESSION_KEY or not ADMIN_PASSWORD:
-    raise RuntimeError("Missing Railway variables ADMIN_PASSWORD or FLASK_SECRET_KEY")
+    raise RuntimeError("Missing ADMIN_PASSWORD or FLASK_SECRET_KEY")
 
 app = Flask(__name__)
 app.secret_key = SESSION_KEY
@@ -56,7 +56,7 @@ input{display:block;width:100%;padding:14px;font-size:17px;border-radius:9px;mar
 PANEL = """
 <!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Voltigo — Centrum integracji</title><style>""" + STYLE + """</style></head>
-<body><main><header><div><h1>Voltigo</h1><p class="muted">Tymczasowe centrum integracji</p></div><a class="ghost" href="/logout">Wyloguj</a></header>
+<body><main><header><div><h1>Voltigo</h1><p class="muted">Centrum zarządzania sprzedażą</p></div><a class="ghost" href="/logout">Wyloguj</a></header>
 <section class="box"><h2>Allegro / voltigotech</h2><p id="a">Sprawdzam połączenie...</p>
 <button id="go" onclick="auth()">Połącz konto Allegro</button>
 <div id="approve" class="hidden"><p>Otwórz Allegro i zatwierdź dostęp dla VoltigoSystem:</p>
@@ -70,7 +70,7 @@ PANEL = """
 </main><script>
 let timer;
 async function api(url, method='GET'){const res=await fetch(url,{method,headers:{'X-Requested-With':'Voltigo','Accept':'application/json'}});const data=await res.json(); if(!res.ok)throw Error(data.error||'Błąd serwera');return data}
-async function status(){try{const d=await api('/api/status');document.getElementById('a').textContent=d.connected?'Połączono z Allegro — '+(d.login||'konto sprzedawcy'):'Allegro jeszcze niepołączone';document.getElementById('config').textContent='Allegro API: '+(d.allegro_configured?'gotowe do autoryzacji':'brakuje danych')+' | HomeScreen CSV: '+(d.feed_configured?'skonfigurowany':'brak adresu')+' | Zapis tokenów: '+(d.persistent_data?'na serwerze':'niedostępny');document.getElementById('go').disabled=!d.allegro_configured}catch(e){document.getElementById('a').textContent=e.message}}
+async function status(){try{const d=await api('/api/status');document.getElementById('a').textContent=d.connected?'Połączono z Allegro — '+(d.login||'konto sprzedawcy'):'Allegro jeszcze niepołączone';document.getElementById('config').textContent='Allegro API: '+(d.allegro_configured?'gotowe do autoryzacji':'brakuje danych')+' | HomeScreen FULL XML/CSV: '+(d.feed_configured?'skonfigurowany':'brak adresu')+' | Zapis tokenów: '+(d.persistent_data?'na serwerze':'niedostępny');document.getElementById('go').disabled=!d.allegro_configured}catch(e){document.getElementById('a').textContent=e.message}}
 async function auth(){const b=document.getElementById('go');b.disabled=true;try{const d=await api('/api/device/start','POST');document.getElementById('approve').classList.remove('hidden');document.getElementById('code').textContent=d.user_code;document.getElementById('link').href=d.verification_uri_complete||d.verification_uri;document.getElementById('progress').textContent='Oczekiwanie na Twoją zgodę w Allegro';if(timer)clearInterval(timer);timer=setInterval(async()=>{try{const x=await api('/api/device/status');if(x.status==='connected'){clearInterval(timer);document.getElementById('approve').classList.add('hidden');await status()}else if(x.status==='error'){clearInterval(timer);document.getElementById('progress').textContent=x.message||'Autoryzacja nieudana'}}catch(e){document.getElementById('progress').textContent=e.message}},7000)}catch(e){alert(e.message)}finally{b.disabled=false}}
 async function preview(){const p=document.getElementById('feed');p.textContent='Pobieram próbkę...';try{p.textContent=JSON.stringify(await api('/api/feed/preview','POST'),null,2)}catch(e){p.textContent=e.message}}
 status();
@@ -258,6 +258,8 @@ def feed_preview():
     parsed = urlparse(FEED_URL)
     if parsed.scheme != "https" or parsed.hostname != "b2b.homescreen.pl":
         return jsonify(error="Dozwolony jest tylko bezpieczny adres HomeScreen"), 400
+    if urlparse(FEED_URL).path.lower().endswith(".xml"):
+        return jsonify(ok=True, format="XML", message="Pełny XML jest przetwarzany strumieniowo w katalogu /catalog; tu nie pobieramy próbki CSV.")
     try:
         with requests.get(FEED_URL, headers=HEADERS, timeout=40, stream=True) as resp:
             resp.raise_for_status()
