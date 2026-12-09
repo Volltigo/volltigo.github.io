@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import zlib
+from xml_catalog import xml_rows
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -21,7 +22,10 @@ from flask import jsonify, render_template_string, request
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DB_PATH = DATA_DIR / "voltigo_catalog.sqlite3"
-FEED_URL = os.getenv("HOMESCREEN_CSV_URL", "").strip()
+FEED_URL = (os.getenv("HOMESCREEN_XML_URL", "").strip()
+            or os.getenv("HOMESCREEN_CSV_URL", "").strip())
+FEED_FORMAT = os.getenv("HOMESCREEN_FEED_FORMAT", "auto").strip().lower()
+MIN_ROWS = max(1, int(os.getenv("HOMESCREEN_MIN_ROWS", "1")))
 SYNC_HOURS = max(1, int(os.getenv("HOMESCREEN_SYNC_HOURS", "6")))
 STATE_LOCK = threading.Lock()
 STATE = {"running": False, "processed": 0, "started": None, "error": None, "last_attempt_ts": 0}
@@ -106,7 +110,7 @@ def import_catalog():
     try:
         feed = urlparse(FEED_URL)
         if feed.scheme != "https" or feed.hostname != "b2b.homescreen.pl":
-            raise ValueError("Niepoprawny adres CSV HomeScreen")
+            raise ValueError("Niepoprawny adres pliku HomeScreen")
         conn = db()
         conn.execute("DROP TABLE IF EXISTS products_import")
         conn.execute("""CREATE TABLE products_import (
@@ -115,31 +119,52 @@ def import_catalog():
         )""")
         conn.commit()
         count = 0
+        columns = []
         with requests.get(FEED_URL, stream=True, timeout=(20, 180),
-                          headers={"User-Agent": "VoltigoCatalog/1.0", "Accept-Encoding": "gzip"}) as res:
-            res.raise_for_status()
-            lines = res.iter_lines(chunk_size=65536, decode_unicode=False)
-            try:
-                first_line = next(lines)
-            except StopIteration:
-                raise ValueError("Plik HomeScreen jest pusty")
-            header = first_line.decode("utf-8-sig", "replace") + "\n"
-            sep = max((",", ";", "\t", "|"), key=lambda s: header.count(s))
-            rows = csv.DictReader(__chain_first(header, lines), delimiter=sep)
-            if not rows.fieldnames or len(rows.fieldnames) < 2:
-                raise ValueError("Nie rozpoznano kolumn pliku CSV")
-            csv.field_size_limit(16_777_216)
+                          headers={"User-Agent": "VoltigoCatalog/2.0", "Accept-Encoding": "gzip"},
+                          allow_redirects=False) as res:
+            if res.status_code != 200:
+                raise ValueError("HomeScreen HTTP " + str(res.status_code))
+            fmt = FEED_FORMAT
+            if fmt == "auto":
+                fmt = "xml" if urlparse(FEED_URL).path.lower().endswith(".xml") else "csv"
+            if fmt == "xml":
+                res.raw.decode_content = True
+                rows = xml_rows(res.raw)
+                columns = ["xml_product_fields"]
+            elif fmt == "csv":
+                lines = res.iter_lines(chunk_size=65536, decode_unicode=False)
+                try:
+                    first_line = next(lines)
+                except StopIteration:
+                    raise ValueError("Plik HomeScreen jest pusty")
+                header = first_line.decode("utf-8-sig", "replace") + "\n"
+                sep = max((",", ";", "\t", "|"), key=lambda v: header.count(v))
+                rows = csv.DictReader(__chain_first(header, lines), delimiter=sep)
+                if not rows.fieldnames or len(rows.fieldnames) < 2:
+                    raise ValueError("Nie rozpoznano kolumn pliku CSV")
+                columns = list(rows.fieldnames)
+                csv.field_size_limit(16_777_216)
+            else:
+                raise ValueError("HOMESCREEN_FEED_FORMAT must be xml, csv or auto")
             batch = []
             for row in rows:
                 if not any(x for x in row.values() if x):
                     continue
                 count += 1
                 rec = {str(k): str(v) if v is not None else "" for k, v in row.items() if k is not None}
-                sku = pick(rec, "sku", "symbol", "kod", "kod produktu", "kod_towaru", "indeks", "product_id", "id", "reference")
+                sku = pick(rec, "sku", "symbol", "kod", "code", "kod produktu",
+                           "kod_towaru", "indeks", "product_id", "id", "reference")
                 ean = pick(rec, "ean", "ean13", "barcode", "kod_ean", "gtin")
-                name = pick(rec, "nazwa", "nazwa produktu", "nazwa_towaru", "name", "product_name", "title")
-                price = pick(rec, "cena netto", "cena_netto", "cena", "price", "price_net", "net_price", "price_pln", "wholesale_price")
-                quantity = pick(rec, "stan", "stan magazynowy", "ilosc", "ilość", "stock", "quantity", "qty", "available")
+                name = pick(rec, "nazwa", "nazwa produktu", "nazwa_towaru",
+                            "name", "product_name", "title")
+                price = pick(rec, "cena netto", "cena_netto", "cena", "price",
+                             "price_net", "net_price", "price_pln", "wholesale_price",
+                             "prices_wholesale_price", "pricing_wholesale_price",
+                             "prices_net", "pricing_net")
+                quantity = pick(rec, "stan", "stan magazynowy", "ilosc", "ilość",
+                                "stock", "quantity", "qty", "available",
+                                "stock_quantity", "stock_available")
                 raw = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), level=3)
                 batch.append((count, sku, ean, name, price, quantity, raw))
                 if len(batch) >= 500:
@@ -153,6 +178,18 @@ def import_catalog():
             if batch:
                 conn.executemany("INSERT INTO products_import VALUES (?,?,?,?,?,?,?)", batch)
                 conn.commit()
+        if count < MIN_ROWS:
+            raise ValueError(
+                f"Katalog zawiera {count} wierszy, mniej niż wymagane {MIN_ROWS}. "
+                "Sprawdź zakres marek i kategorii pliku FULL HomeScreen.")
+        valid = conn.execute(
+            "SELECT COUNT(DISTINCT sku) FROM products_import "
+            "WHERE TRIM(sku) != '' AND TRIM(price) != ''"
+        ).fetchone()[0]
+        if valid < MIN_ROWS:
+            raise ValueError(
+                f"Poprawnych, unikatowych SKU z ceną: {valid}; wymagane {MIN_ROWS}. "
+                "Sprawdź mapowanie XML i cennik B2B.")
         if count == 0:
             raise ValueError("Nie pobrano żadnych produktów")
         conn.execute("BEGIN IMMEDIATE")
@@ -162,7 +199,7 @@ def import_catalog():
         conn.execute("CREATE INDEX IF NOT EXISTS ix_prod_ean ON products(ean)")
         setmeta(conn, "count", count)
         setmeta(conn, "last_success", now_iso())
-        setmeta(conn, "columns", json.dumps(rows.fieldnames, ensure_ascii=False))
+        setmeta(conn, "columns", json.dumps(columns, ensure_ascii=False))
         conn.commit()
         print("VOLTIGO_CATALOG: COMPLETE", count, flush=True)
         with STATE_LOCK:
