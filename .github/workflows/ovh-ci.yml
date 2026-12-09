@@ -1,0 +1,22 @@
+name: OVH production checks
+
+on:
+  push:
+    branches:
+      - voltigo-ovh-production
+  workflow_dispatch:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile production app
+        run: python -m compileall -q app.py catalog.py xml_catalog.py saleplan.py autolister.py orders.py inventory.py autopublish.py homescreen_orders.py pricing.py monitoring.py
+      - name: Test full XML streaming
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Validate OVH Compose configuration
+        run: docker compose --env-file deploy/ovh/.env.example -f deploy/ovh/compose.yaml config --quiet
