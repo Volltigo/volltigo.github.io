@@ -17,13 +17,11 @@ import requests
 from catalog import db, meta
 from saleplan import API, ACCEPT, allegro_get, decimal_value, simulated_price, stock_value
 from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID
-from pricing import TARGET_MARGIN, profit_margin, required_price
+from pricing import profit_margin
 
 ENABLED = os.getenv("VOLTIGO_AUTO_PUBLISH", "0") == "1"
 WORKERS = max(1, min(5, int(os.getenv("VOLTIGO_PUBLISH_WORKERS", "3"))))
 MAX_PUBLISH = max(1, min(60000, int(os.getenv("VOLTIGO_PUBLISH_MAX", "60000"))))
-OTHER_COSTS = Decimal("8.00")
-MIN_MARGIN = Decimal("10.00")
 GUARD = threading.Lock()
 COUNTERS = {"active": False, "latest": ""}
 
@@ -120,66 +118,42 @@ def review_one(token, row):
     stock = int((offer.get("stock") or {}).get("available") or 0)
     if stock < 1:
         return "hold", "Nie ma stanu w ofercie", offer_id
-    gross = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
-    minimum = decimal_value(simulated_price(cost))
-    if gross is None or minimum is None:
+    selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
+    if selling_price.get("currency") != "PLN":
+        return "hold", "Waluta oferty nie jest PLN", offer_id
+    gross = decimal_value(selling_price.get("amount"))
+    desired = decimal_value(simulated_price(cost))
+    if gross is None or desired is None:
         return "hold", "Brak ceny sprzedaży", offer_id
-    if gross < minimum:
-        code = patch(token, offer_id, {
-            "sellingMode": {"price": {"amount": str(minimum), "currency": "PLN"}}
-        })
-        if code not in (200, 202):
-            return "hold", "Nie udało się podnieść ceny: HTTP " + str(code), offer_id
-        time.sleep(2)
-        code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
-        if code != 200:
-            return "hold", "Cena niepotwierdzona", offer_id
-        gross = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
-        if gross is None or gross < minimum:
-            return "hold", "Zmiana ceny jeszcze niezatwierdzona", offer_id
-
     category = (offer.get("category") or {}).get("id")
     if not category:
         return "hold", "Brak kategorii w ofercie", offer_id
-    # Final authority is the fee actually quoted by Allegro for THIS product.
-    # Repeat fee-preview after each price adjustment: a percentage estimate alone
-    # cannot authorize publication. A failed preview leaves the offer INACTIVE.
-    for attempt in range(5):
-        fees, error = request_fee(token, category, str(gross), offer)
-        if error or fees is None:
-            return "hold", error or "Brak prowizji Allegro", offer_id
-        margin, real_profit = profit_margin(gross, cost, fees)
-        if margin >= TARGET_MARGIN:
-            break
-        if attempt == 4:
-            return "hold", "Nie udało się uzyskać marży 30% po 5 kalkulacjach", offer_id
-        try:
-            new_gross = required_price(cost, gross, fees)
-        except (ValueError, ArithmeticError):
-            return "hold", "Opłaty nie pozwalają wyliczyć marży 30%", offer_id
-        if new_gross <= gross:
-            new_gross = gross + Decimal("0.01")
+    fees, error = request_fee(token, category, str(desired), offer)
+    if error or fees is None:
+        return "hold", error or "Brak prowizji Allegro", offer_id
+    _, real_profit = profit_margin(desired, cost, fees)
+    if real_profit < 0:
+        return "hold", "Strata przy cenie z reguły; cena nie została podniesiona", offer_id
+    if gross != desired:
         code = patch(token, offer_id, {
-            "sellingMode": {"price": {"amount": str(new_gross), "currency": "PLN"}}
+            "sellingMode": {"price": {"amount": str(desired), "currency": "PLN"}}
         })
         if code not in (200, 202):
             return "hold", "Zmiana ceny nie powiodła się: HTTP " + str(code), offer_id
         time.sleep(2)
         code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
-        if code != 200:
-            return "hold", "Nie potwierdzono poprawionej ceny", offer_id
-        gross = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
-        if gross is None or gross < new_gross:
-            return "hold", "Nowa cena jeszcze niepotwierdzona", offer_id
-    else:
-        return "hold", "Brak potwierdzonej marży 30%", offer_id
+        selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
+        if (code != 200 or decimal_value(selling_price.get("amount")) != desired
+                or selling_price.get("currency") != "PLN"
+                or (offer.get("publication") or {}).get("status") != "INACTIVE"
+                or (offer.get("category") or {}).get("id") != category
+                or (offer.get("validation") or {}).get("errors")):
+            return "hold", "Cena lub stan oferty niepotwierdzone po zmianie", offer_id
 
-    # Activate only when the fee preview at the confirmed price meets the target.
     status = patch(token, offer_id, {"publication": {"status": "ACTIVE"}})
     if status not in (200, 202):
         return "hold", "Nie udało się uruchomić: HTTP " + str(status), offer_id
-    return "activating", "Zlecono aktywację; marża " + str(
-        (margin * 100).quantize(Decimal("0.01"))) + "%, zysk " + str(
+    return "activating", "Zlecono aktywację; cena " + str(desired) + " PLN, wynik po kosztach " + str(
         real_profit.quantize(Decimal("0.01"))), offer_id
 
 

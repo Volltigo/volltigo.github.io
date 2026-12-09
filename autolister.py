@@ -311,9 +311,7 @@ def run_worker(valid_token):
 
 
 def pilot_fee_check(valid_token):
-    """Check commission and publication validation for one newly drafted offer.
-    Read only; publication is not triggered here.
-    """
+    """Check one draft via the same guard as the automatic publisher."""
     time.sleep(20)
     try:
         token = valid_token()
@@ -362,90 +360,26 @@ def pilot_fee_check(valid_token):
         if not category or decimal_value(gross) is None or not recommended_gross:
             print("VOLTIGO_PILOT: MISSING_CATEGORY_OR_PRICE", flush=True)
             return
-        if decimal_value(recommended_gross) > decimal_value(gross):
-            patch_res = requests.patch(
-                API + "/sale/product-offers/" + item["offer_id"],
-                json={"sellingMode": {"price": {"amount": recommended_gross, "currency": "PLN"}}},
-                headers={"Authorization": f"Bearer {token}",
-                         "Accept": ACCEPT, "Content-Type": ACCEPT}, timeout=25)
-            if patch_res.status_code not in (200, 202):
-                print("VOLTIGO_PILOT: REPRICE_FAILED", patch_res.status_code, flush=True)
-                return
-            print("VOLTIGO_PILOT: REPRICED",
-                  json.dumps({"offer": item["offer_id"], "gross": recommended_gross}), flush=True)
-            time.sleep(3)
-            code, offer = allegro_get(token, "/sale/product-offers/" + item["offer_id"])
-            if code != 200:
-                return
-            gross = str(((offer.get("sellingMode") or {}).get("price") or {}).get("amount") or "")
-            if gross != recommended_gross:
-                print("VOLTIGO_PILOT: REPRICE_PENDING", flush=True)
-                return
-        fee_request = {
-            "offer": {
-                "category": {"id": category},
-                "parameters": offer.get("parameters") or [],
-                "sellingMode": {
-                    "format": "BUY_NOW",
-                    "price": {"amount": gross, "currency": "PLN"}
-                },
-                "publication": {"status": "ACTIVE"},
-                "promotion": {"emphasized": False, "bold": False,
-                              "highlight": False, "departmentPage": False}
-            }
-        }
-        res = requests.post(API + "/pricing/offer-fee-preview", json=fee_request,
-                            headers={"Authorization": f"Bearer {token}",
-                                     "Accept": ACCEPT, "Content-Type": ACCEPT},
-                            timeout=25)
-        body = res.json() if res.content else {}
-        if res.status_code != 200:
-            print("VOLTIGO_PILOT: FEE_PREVIEW_FAILED",
-                  json.dumps({"http": res.status_code,
-                              "errors": str(body.get("errors", ""))[:350]},
-                             ensure_ascii=False), flush=True)
+        from autopublish import request_fee, review_worker
+        from pricing import profit_margin
+        fees, error = request_fee(token, category, recommended_gross, offer)
+        if error or fees is None:
+            print("VOLTIGO_PILOT: FEE_PREVIEW_FAILED", str(error)[:150], flush=True)
             return
-        commissions = body.get("commissions") or []
-        quotes = body.get("quotes") or []
-        total_commission = sum(
-            (decimal_value(x.get("fee", {}).get("amount")) or Decimal(0))
-            for x in commissions)
-        listing_fee = sum(
-            (decimal_value(x.get("fee", {}).get("amount")) or Decimal(0))
-            for x in quotes if x.get("type") == "listingFee")
-        cost = decimal_value(item["cost_net"])
-        gross_d = decimal_value(gross)
-        profit = gross_d / Decimal("1.23") - cost - total_commission - listing_fee - Decimal("8.00")
+        _, profit = profit_margin(recommended_gross, cost_net, fees)
         print("VOLTIGO_PILOT: FEE_CHECK",
               json.dumps({"sku": item["sku"], "offer": item["offer_id"],
-                          "price_gross": gross, "cost_net": str(cost),
-                          "commission": str(total_commission), "listing_fee": str(listing_fee),
-                          "profit_after_buffer": str(profit.quantize(Decimal("0.01"))),
-                          "target_met": profit >= max(Decimal("10.00"), cost * Decimal("0.20"))},
-                         ensure_ascii=False), flush=True)
-        target = max(Decimal("10.00"), cost * Decimal("0.20"))
+                          "price_gross": recommended_gross, "cost_net": str(cost_net),
+                          "fees": str(fees), "profit_after_costs": str(profit.quantize(Decimal("0.01"))),
+                          "target_met": profit >= 0}, ensure_ascii=False), flush=True)
         with db() as c:
             setmeta(c, "pilot_fee_checked_offer", item["offer_id"])
             setmeta(c, "pilot_fee_profit", str(profit.quantize(Decimal("0.01"))))
             c.commit()
+        # Prevent two publishers racing for the same ready row.
         if (os.getenv("VOLTIGO_PILOT_PUBLISH", "0") == "1"
-                and profit >= target
-                and ((offer.get("publication") or {}).get("status") == "INACTIVE")
-                and not (offer.get("validation") or {}).get("errors")):
-            res_pub = requests.patch(
-                API + "/sale/product-offers/" + item["offer_id"],
-                json={"publication": {"status": "ACTIVE"}},
-                headers={"Authorization": f"Bearer {token}",
-                         "Accept": ACCEPT, "Content-Type": ACCEPT}, timeout=25)
-            print("VOLTIGO_PILOT: PUBLISH_REQUEST",
-                  json.dumps({"http": res_pub.status_code, "offer": item["offer_id"],
-                              "body": str(res_pub.json() if res_pub.content else {})[:350]},
-                             ensure_ascii=False), flush=True)
-            if res_pub.status_code in (200, 202):
-                with db() as c:
-                    set_status(c, item["sku"], "activating", item["offer_id"], gross, "PILOT_ACTIVE_REQUESTED")
-        elif os.getenv("VOLTIGO_PILOT_PUBLISH", "0") == "1":
-            print("VOLTIGO_PILOT: BLOCKED_BY_GUARD", flush=True)
+                and os.getenv("VOLTIGO_AUTO_PUBLISH", "0") != "1" and profit >= 0):
+            review_worker(token, item)
     except Exception as exc:
         print("VOLTIGO_PILOT: ERROR", str(exc)[:180], flush=True)
 

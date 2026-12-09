@@ -2,19 +2,18 @@
 
 Old offers must not keep selling at unknown or outdated prices. Pause
 their stock first, then restore it only after a fresh supplier feed and
-an actual Allegro fee preview prove the required 30% sales margin.
+an actual Allegro fee preview show no loss at the fixed listing price.
 """
 import json
 import os
 import threading
 import time
 from datetime import datetime, timezone
-from decimal import Decimal
 import requests
 
 from catalog import db, meta, setmeta
 from saleplan import API, ACCEPT, decimal_value, stock_value, allegro_get
-from pricing import pricing_ready, TARGET_MARGIN, profit_margin, required_price, PricingNotReady
+from pricing import initial_price, pricing_ready, profit_margin
 
 RUN = os.getenv("VOLTIGO_INVENTORY_SYNC", "1") == "1"
 INTERVAL_SEC = max(300, int(os.getenv("VOLTIGO_INVENTORY_SYNC_SECONDS", "1200")))
@@ -33,36 +32,34 @@ def patch_offer(token, offer_id, changes):
 
 
 def validated_offer(token, offer_id, original, net_cost):
-    """Raise price as needed, and confirm actual commission at the final price."""
-    # Import lazily to avoid the circular dependency with autolister/autopublish.
+    """Set the fixed price in either direction; never raise it to recover fees."""
     from autopublish import request_fee
-    offer = original
-    for attempt in range(5):
-        price = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
-        category = (offer.get("category") or {}).get("id")
-        if price is None or not category:
-            return False, "price/category missing"
-        fees, error = request_fee(token, category, str(price), offer)
-        if error or fees is None:
-            return False, "fee preview unavailable: " + str(error)
-        margin, profit = profit_margin(price, net_cost, fees)
-        if margin >= TARGET_MARGIN:
-            return True, "margin=" + str((margin * 100).quantize(Decimal("0.01")))
-        desired = required_price(net_cost, price, fees)
-        if desired <= price:
-            return False, "cannot raise price safely"
-        if not patch_offer(token, offer_id, {
-            "sellingMode": {"price": {"amount": str(desired), "currency": "PLN"}}
-        }):
-            return False, "Allegro rejected repricing"
-        time.sleep(2)
-        code, offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
-        if code != 200:
-            return False, "Allegro price confirmation unavailable"
-        confirmed = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
-        if confirmed is None or confirmed < desired:
-            return False, "new price not confirmed"
-    return False, "fee preview failed to converge"
+    desired = initial_price(net_cost)
+    before = ((original.get("sellingMode") or {}).get("price") or {})
+    category = (original.get("category") or {}).get("id")
+    if decimal_value(before.get("amount")) is None or not category or before.get("currency") != "PLN":
+        return False, "price/category/currency missing or invalid"
+    fees, error = request_fee(token, category, str(desired), original)
+    if error or fees is None:
+        return False, "fee preview unavailable: " + str(error)
+    _, profit = profit_margin(desired, net_cost, fees)
+    if profit < 0:
+        return False, "loss at the configured fixed price"
+    if decimal_value(before.get("amount")) == desired:
+        return True, "fixed price PLN " + str(desired)
+    if not patch_offer(token, offer_id, {
+        "sellingMode": {"price": {"amount": str(desired), "currency": "PLN"}}
+    }):
+        return False, "Allegro rejected repricing"
+    time.sleep(2)
+    code, offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
+    confirmed = ((offer.get("sellingMode") or {}).get("price") or {})
+    if (code != 200 or decimal_value(confirmed.get("amount")) != desired
+            or confirmed.get("currency") != "PLN"
+            or (offer.get("category") or {}).get("id") != category
+            or (offer.get("publication") or {}).get("status") != "ACTIVE"):
+        return False, "new price not confirmed"
+    return True, "fixed price PLN " + str(desired)
 
 
 def sync_once(valid_token):
@@ -139,7 +136,11 @@ def sync_once(valid_token):
                 failures += 1
                 continue
             new_price = decimal_value(((verified_offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
-            if old_price is not None and new_price is not None and new_price != old_price:
+            latest = ((verified_offer.get("sellingMode") or {}).get("price") or {})
+            if latest.get("currency") != "PLN" or new_price != initial_price(cost):
+                failures += 1
+                continue
+            if old_price is not None and new_price != old_price:
                 repriced += 1
             if patch_offer(token, offer_id, {"stock": {"available": min(10, quantity)}}):
                 restored += 1

@@ -17,11 +17,6 @@ from pricing import initial_price
 API = "https://api.allegro.pl"
 ACCEPT = "application/vnd.allegro.public.v1+json"
 TEST_LOCK = threading.Lock()
-# The source says wholesale_price: treat as supplier NET price for estimates only.
-VAT = Decimal("1.23")
-COMMISSION_RATE = Decimal("0.25")  # illustrative, actual Allegro commissions vary by category
-TARGET_PROFIT_ON_COST = Decimal("0.25")
-OTHER_COST_NET = Decimal("8.00")
 DEFAULT_LIMIT = 70
 
 PAGE = '''
@@ -39,8 +34,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;b
 <p class="muted">Produkty z HomeScreen. Walidacja przed publikacją. Nic nie jest tu automatycznie aktywowane.</p>
 <div class="panel"><div class="stat" id="total">—</div><p>Produkty z hurtowni</p><p id="stat"></p></div>
 <div class="panel"><h2>Symulacja ceny sprzedaży</h2><p class="muted">
-Wycena wstępna: 30% marży od ceny sprzedaży po kosztach zakupu, logistyki i prowizji. VAT sprzedaży obecnie wyłączony. Dokładna prowizja musi zostać sprawdzona z Allegro przed publikacją.
-Prowizje i koszty trzeba sprawdzić w poszczególnych kategoriach przed sprzedażą.</p>
+Cena ofertowa brutto: cena zakupu netto z hurtowni × 1,80 + 15 zł. To 80% narzutu, nie 80% marży po kosztach.
+Prowizja i koszty są sprawdzane przed publikacją; nie podnoszą ceny z tej reguły.</p>
 <div style="overflow-x:auto"><table><thead><tr><th>SKU</th><th>Nazwa</th><th>Hurt netto</th><th>Stan</th><th>Cena brutto (sym.)</th></tr></thead><tbody id="rows"></tbody></table></div></div>
 <div class="panel"><h2>Allegro — weryfikacja ustawień</h2>
 <button onclick="check()">Sprawdź konto i dostawy</button><pre id="settings">Nie sprawdzono</pre></div>
@@ -102,8 +97,7 @@ def valid_gtin(ean):
 
 
 def simulated_price(cost):
-    # Preliminary floor, not authorization to publish. Per-offer real Allegro
-    # fees and 30% margin are checked in autopublish before activation.
+    # Exact listing price; separate fee and loss checks do not change it.
     if cost is None:
         return None
     try:

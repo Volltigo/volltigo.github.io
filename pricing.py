@@ -1,4 +1,4 @@
-"""Voltigo pricing: margin after real costs; fail closed when costs are unverified.
+"""Voltigo fixed listing price and separate loss-prevention checks.
 
 HomeScreen account-level fulfillment fees and courier contracts are not public.
 Do NOT assume free packing, no supplier fee, or zero-cost delivery.
@@ -8,7 +8,7 @@ even if a buyer might reimburse it separately. Separate shipping revenue must
 be reconciled at order level, not silently deducted from a product cost.
 """
 import os
-from decimal import Decimal, ROUND_CEILING, InvalidOperation
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
 
 class PricingNotReady(ValueError):
@@ -25,22 +25,16 @@ def config_decimal(name, default):
     return value
 
 
-TARGET_MARGIN = config_decimal("VOLTIGO_TARGET_MARGIN", "0.60")
 PURCHASE_VAT_FACTOR = config_decimal("VOLTIGO_PURCHASE_VAT_FACTOR", "1.23")
 SALE_VAT_FACTOR = config_decimal("VOLTIGO_SALE_VAT_FACTOR", "1")
-ESTIMATED_FEE_RATE = config_decimal("VOLTIGO_ESTIMATED_FEE_RATE", "0.25")
 # Temporary risk allowance is a budget, NOT a verified HomeScreen courier/packing tariff.
 # User authorized provisional listing while the supplier fee schedule is pending.
 PROVISIONAL_MODE = os.getenv("VOLTIGO_ALLOW_PROVISIONAL_COSTS", "0") == "1"
 
-if not Decimal("0") < TARGET_MARGIN < Decimal("0.80"):
-    raise PricingNotReady("Invalid target margin")
 if not Decimal("1") <= PURCHASE_VAT_FACTOR <= Decimal("1.30"):
     raise PricingNotReady("Invalid supplier VAT factor")
 if not Decimal("1") <= SALE_VAT_FACTOR <= Decimal("1.30"):
     raise PricingNotReady("Invalid sales VAT factor")
-if not Decimal("0") <= ESTIMATED_FEE_RATE < Decimal("0.60"):
-    raise PricingNotReady("Invalid initial Allegro fee estimate")
 
 
 def _verified_cost(name):
@@ -59,7 +53,7 @@ def _verified_cost(name):
 def fulfillment_cost():
     if PROVISIONAL_MODE:
         # An explicit conservative reserve for unknown carrier, packing and order
-        # charges. The true amounts MUST be reconciled before promising 60% net.
+        # charges. The true amounts still need reconciliation.
         return _verified_cost("VOLTIGO_PROVISIONAL_ORDER_COST_GROSS")
     packing = _verified_cost("VOLTIGO_HOMESCREEN_PACKING_GROSS")
     courier = _verified_cost("VOLTIGO_COURIER_SHIPPING_GROSS")
@@ -85,14 +79,18 @@ def pricing_ready():
     return True, "provisional_cost_reserve_active" if PROVISIONAL_MODE else "verified_cost_inputs_present"
 
 
-def round_up(value):
-    return value.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+def supplier_net_price(value):
+    try:
+        net = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise PricingNotReady("Missing valid supplier purchase price") from exc
+    if not net.is_finite() or net <= 0:
+        raise PricingNotReady("Missing valid supplier purchase price")
+    return net
 
 
 def purchase_cost(cost_net):
-    net = Decimal(cost_net)
-    if not net.is_finite() or net <= 0:
-        raise PricingNotReady("Missing valid supplier purchase price")
+    net = supplier_net_price(cost_net)
     supplier_gross = net * PURCHASE_VAT_FACTOR
     return supplier_gross + fulfillment_cost() + net * supplier_fee_rate()
 
@@ -109,20 +107,7 @@ def profit_margin(price_gross, cost_net, actual_fees):
 
 
 def initial_price(cost_net):
-    denominator = (Decimal("1") - TARGET_MARGIN) / SALE_VAT_FACTOR - ESTIMATED_FEE_RATE
-    if denominator <= 0:
-        raise PricingNotReady("Estimated Allegro fee too high for margin target")
-    return round_up(purchase_cost(cost_net) / denominator)
-
-
-def required_price(cost_net, observed_gross, observed_fees):
-    gross = Decimal(observed_gross)
-    fees = Decimal(observed_fees)
-    if not gross.is_finite() or gross <= 0 or not fees.is_finite() or fees < 0:
-        raise PricingNotReady("Invalid Allegro fee preview")
-    effective_fee_rate = fees / gross
-    denominator = (Decimal("1") - TARGET_MARGIN) / SALE_VAT_FACTOR - effective_fee_rate
-    if denominator <= 0:
-        raise PricingNotReady("Allegro fees too high to achieve margin target")
-    # Estimate only: the final price still needs another real Allegro fee-preview.
-    return round_up(purchase_cost(cost_net) / denominator * Decimal("1.005"))
+    """Use supplier catalog NET cost as the basis, return final Allegro gross PLN."""
+    return (supplier_net_price(cost_net) * Decimal("1.80") + Decimal("15.00")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
