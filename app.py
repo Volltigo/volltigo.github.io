@@ -1,5 +1,4 @@
-"""Voltigo temporary control panel: Allegro device authorization + HomeScreen CSV inspection.
-No automated listing, payments, shipping, or order updates until separately implemented.
+"""Voltigo authenticated control panel for Allegro and HomeScreen integrations.
 All sensitive configuration comes from Railway environment variables.
 """
 import csv
@@ -65,6 +64,7 @@ PANEL = """
 <p>Kod:</p><p class="code" id="code"></p><p class="muted" id="progress"></p></div></section>
 <section class="box"><h2>HomeScreen / produkty</h2><p><a class="action" href="/homescreen">Połącz automatyczne zamówienia HomeScreen</a></p><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
+<section class="box"><h2>Centrum dowodzenia</h2><p><a class="action" href="/monitor">Liczba aktywnych ofert na Allegro, ceny, kolejka i zamówienia</a></p><p class="muted">Dane na żywo z Allegro, aktualizowane automatycznie co 5 minut.</p></section>
 <section class="box"><h2>Oferty Allegro</h2><p><a class="action" href="/orders">Zamówienia — automatyczny odbiór</a></p><p><a class="action" href="/auto">Automatyczne wystawianie — kolejka</a></p><p><a class="action" href="/allegro">Przygotowanie i kontrola wystawiania</a></p></section><section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
 <p class="muted">Import pełnego katalogu, reguły cenowe, automatyzacja ofert i zamówień to osobne etapy. Nic nie jest publikowane bez sprawdzenia konfiguracji.</p></section>
 </main><script>
@@ -338,3 +338,8 @@ start_autopublish(valid_token)
 # Allegro -> HomeScreen REST Orders API: walidacja, przełączenie i panel klucza API.
 from homescreen_orders import register_homescreen
 register_homescreen(app, protected, valid_token)
+
+
+# Read-only metrics: exact seller counts from Allegro and local operational data.
+from monitoring import register_monitoring
+register_monitoring(app, protected, valid_token)
