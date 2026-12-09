@@ -67,8 +67,8 @@ def set_status(conn, sku, status, offer_id="", price="", reason=""):
 def non_blocking_product_search(token, gtin, product_name):
     code, body = allegro_get(token, "/sale/products",
                              {"phrase": gtin, "mode": "GTIN", "language": "pl-PL"})
-    if code == 429:
-        raise requests.HTTPError("Allegro limit 429")
+    if code in (408, 425, 429) or code >= 500:
+        raise requests.HTTPError("Przejściowy błąd wyszukiwania Allegro HTTP " + str(code))
     if code != 200:
         return None, "wyszukiwanie produktu HTTP " + str(code)
     candidates = body.get("products") or []
@@ -92,8 +92,8 @@ def non_blocking_product_search(token, gtin, product_name):
 
 def get_existing_offer(token, sku):
     code, body = allegro_get(token, "/sale/offers", {"external.id": sku, "limit": 1})
-    if code == 429:
-        raise requests.HTTPError("Allegro limit 429")
+    if code in (408, 425, 429) or code >= 500:
+        raise requests.HTTPError("Przejściowy błąd wyszukiwania ofert HTTP " + str(code))
     if code != 200:
         raise requests.HTTPError("Błąd wyszukiwania duplikatów " + str(code))
     offers = body.get("offers") or []
@@ -207,6 +207,11 @@ def claim_products(max_batch):
                  AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL) >= 1
                  AND (q.sku IS NULL
                       OR (q.status='blocked' AND q.reason='Stan poniżej 2 sztuk')
+                      OR (q.status='blocked' AND q.reason IN
+                          ('Brak produktu w katalogu Allegro', 'Nazwa niezgodna z katalogiem Allegro',
+                           'EAN wskazuje kilka podobnych produktów')
+                          AND COALESCE(q.attempted_count,0) < 4
+                          AND (julianday('now') - julianday(q.updated_at))*86400 >= 43200)
                       OR (q.status='retry' AND COALESCE(q.attempted_count,0) < 6
                           AND (julianday('now') - julianday(q.updated_at))*86400 >= 120))
                GROUP BY p.sku ORDER BY MIN(p.ordinal) LIMIT ?""",
@@ -220,6 +225,11 @@ def claim_products(max_batch):
         c.executemany(
             """UPDATE allegro_queue SET status='processing',updated_at=?
                WHERE sku=? AND ((status='blocked' AND reason='Stan poniżej 2 sztuk')
+                                OR (status='blocked' AND reason IN
+                                    ('Brak produktu w katalogu Allegro', 'Nazwa niezgodna z katalogiem Allegro',
+                                     'EAN wskazuje kilka podobnych produktów')
+                                    AND COALESCE(attempted_count,0) < 4
+                                    AND (julianday('now') - julianday(updated_at))*86400 >= 43200)
                                 OR status='retry')""",
             [(when, r["sku"]) for r in records])
         c.commit()
@@ -429,6 +439,13 @@ def register_autolister(app, protected, valid_token):
         # Re-evaluate only transient "no match" outcomes after matching improved.
         c.execute("DELETE FROM allegro_queue WHERE status='blocked' AND reason='Brak jednoznacznego dopasowania produktu'")
         c.commit()
+        blocked_summary = c.execute(
+            """SELECT COALESCE(NULLIF(reason,''),'(bez powodu)') AS reason,COUNT(*) AS count
+               FROM allegro_queue WHERE status='blocked'
+               GROUP BY reason ORDER BY count DESC LIMIT 20"""
+        ).fetchall()
+        print("VOLTIGO_BLOCKERS: SUMMARY " +
+              json.dumps([dict(x) for x in blocked_summary], ensure_ascii=False), flush=True)
 
     @app.get("/auto")
     @protected
@@ -440,11 +457,17 @@ def register_autolister(app, protected, valid_token):
     def auto_status():
         with db() as c:
             stats = current_stats(c)
+            blocked_reasons = c.execute(
+                """SELECT COALESCE(NULLIF(reason,''),'(bez powodu)') AS reason,COUNT(*) AS count
+                   FROM allegro_queue WHERE status='blocked'
+                   GROUP BY reason ORDER BY count DESC LIMIT 20"""
+            ).fetchall()
             latest = c.execute("""SELECT sku,status,offer_id,reason,updated_at
                                      FROM allegro_queue ORDER BY updated_at DESC LIMIT 10""").fetchall()
         with WORKER_LOCK:
             worker_state = COUNTERS.copy()
-        return jsonify(stats=stats, latest=[dict(x) for x in latest], worker_active=worker_state["active"],
+        return jsonify(stats=stats, blocked_reasons=[dict(x) for x in blocked_reasons],
+                       latest=[dict(x) for x in latest], worker_active=worker_state["active"],
                        limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS,
                        concurrent_workers=WORKERS, batch_size=WORKERS * 12)
 
