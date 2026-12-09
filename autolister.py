@@ -64,6 +64,25 @@ def set_status(conn, sku, status, offer_id="", price="", reason=""):
     conn.commit()
 
 
+def _title_match_score(source_title, catalog_title):
+    """Compare order-independent tokens and guard against mismatched model numbers."""
+    source = re.sub(r"\W+", "", str(source_title).casefold())[:120]
+    catalog = re.sub(r"\W+", "", str(catalog_title).casefold())[:120]
+    source_tokens = set(re.findall(r"[^\W_]{2,}", str(source_title).casefold()))
+    catalog_tokens = set(re.findall(r"[^\W_]{2,}", str(catalog_title).casefold()))
+    if not source_tokens or not catalog_tokens:
+        return 0.0
+    source_models = {x for x in source_tokens if any(ch.isdigit() for ch in x)}
+    catalog_models = {x for x in catalog_tokens if any(ch.isdigit() for ch in x)}
+    # Reject products whose model, generation, size or other numeric identifier differs.
+    if source_models and catalog_models and source_models != catalog_models:
+        return 0.0
+    ordered_score = SequenceMatcher(None, source, catalog).ratio()
+    shared = len(source_tokens.intersection(catalog_tokens))
+    token_score = (2 * shared) / (len(source_tokens) + len(catalog_tokens))
+    return max(ordered_score, token_score) if shared >= 2 else ordered_score
+
+
 def non_blocking_product_search(token, gtin, product_name):
     code, body = allegro_get(token, "/sale/products",
                              {"phrase": gtin, "mode": "GTIN", "language": "pl-PL"})
@@ -75,10 +94,8 @@ def non_blocking_product_search(token, gtin, product_name):
     exact = [x for x in candidates if x.get("id") and x.get("name")]
     if not exact:
         return None, "Brak produktu w katalogu Allegro"
-    a = re.sub(r"\W+", "", str(product_name).lower())[:100]
     scored = sorted(
-        ((SequenceMatcher(None, a,
-                         re.sub(r"\W+", "", str(x.get("name", "")).lower())[:100]).ratio(), x)
+        ((_title_match_score(product_name, str(x.get("name", ""))), x)
          for x in exact),
         key=lambda pair: pair[0], reverse=True
     )
@@ -436,8 +453,17 @@ def pilot_fee_check(valid_token):
 def register_autolister(app, protected, valid_token):
     with db() as c:
         init_queue(c)
-        # Re-evaluate only transient "no match" outcomes after matching improved.
-        c.execute("DELETE FROM allegro_queue WHERE status='blocked' AND reason='Brak jednoznacznego dopasowania produktu'")
+        # Re-evaluate once after upgrading matching; keep records and existing offer IDs intact.
+        # Only offers with no Allegro ID and a prior title-mismatch block are requeued.
+        if meta(c, "allegro_name_rematch_version", "") != "token_model_guard_v1":
+            requeued = c.execute(
+                """UPDATE allegro_queue SET status='retry',attempted_count=0,
+                   updated_at=datetime('now','-5 minutes')
+                   WHERE status='blocked' AND reason='Nazwa niezgodna z katalogiem Allegro'
+                     AND (offer_id='' OR offer_id IS NULL)"""
+            ).rowcount
+            setmeta(c, "allegro_name_rematch_version", "token_model_guard_v1")
+            print("VOLTIGO_BLOCKERS: REQUEUED_NAME_MISMATCH", requeued, flush=True)
         c.commit()
         blocked_summary = c.execute(
             """SELECT COALESCE(NULLIF(reason,''),'(bez powodu)') AS reason,COUNT(*) AS count
