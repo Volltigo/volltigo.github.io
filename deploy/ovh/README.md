@@ -25,6 +25,7 @@ sudo mkdir -p /srv/voltigo/data
 sudo chown 10001:10001 /srv/voltigo/data
 sudo git clone --branch voltigo-ovh-production \
   https://github.com/Volltigo/volltigo.github.io.git /srv/voltigo/app
+sudo chown -R "$USER":"$USER" /srv/voltigo/app
 cd /srv/voltigo/app
 cp deploy/ovh/.env.example deploy/ovh/.env
 chmod 600 deploy/ovh/.env
