@@ -384,6 +384,49 @@ def pilot_fee_check(valid_token):
         print("VOLTIGO_PILOT: ERROR", str(exc)[:180], flush=True)
 
 
+
+def startup_draft_audit(valid_token):
+    """Bounded read-only diagnostics: no changes to offers or the queue."""
+    time.sleep(3)
+    try:
+        with db() as c:
+            reasons = c.execute(
+                """SELECT COALESCE(NULLIF(reason,''),'(bez powodu)') AS reason,
+                          COUNT(*) AS count
+                   FROM allegro_queue WHERE status='draft'
+                   GROUP BY reason ORDER BY count DESC LIMIT 8"""
+            ).fetchall()
+            sample = c.execute(
+                """SELECT MIN(offer_id) AS offer_id
+                   FROM allegro_queue
+                   WHERE status='draft' AND offer_id IS NOT NULL AND offer_id!=''
+                   GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 6"""
+            ).fetchall()
+        def redact(reason):
+            return re.sub(r'(https?://\S+|\S+@\S+)', '[redacted]', str(reason))[:120]
+        print("VOLTIGO_DRAFT_AUDIT REASONS " + json.dumps(
+              [{"reason": redact(r["reason"]), "count": r["count"]} for r in reasons],
+              ensure_ascii=False), flush=True)
+        token = valid_token()
+        if not token:
+            print("VOLTIGO_DRAFT_AUDIT NO_TOKEN", flush=True)
+            return
+        rows = []
+        for row in sample:
+            code, offer = allegro_get(token, "/sale/product-offers/" + str(row["offer_id"]))
+            info = {"http": code}
+            if code == 200 and isinstance(offer, dict):
+                info["status"] = (offer.get("publication") or {}).get("status")
+                errors = (offer.get("validation") or {}).get("errors") or []
+                info["errors"] = [{"code":str(e.get("code") or "")[:64],
+                                  "path":str(e.get("path") or "")[:96]}
+                                  for e in errors[:6] if isinstance(e, dict)]
+            rows.append(info)
+        print("VOLTIGO_DRAFT_AUDIT ALLEGRO " + json.dumps(rows), flush=True)
+    except Exception as exc:
+        print("VOLTIGO_DRAFT_AUDIT ERROR " + type(exc).__name__, flush=True)
+
+
 def register_autolister(app, protected, valid_token):
     with db() as c:
         init_queue(c)
@@ -430,6 +473,9 @@ def register_autolister(app, protected, valid_token):
                        latest=[dict(x) for x in latest], worker_active=worker_state["active"],
                        limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS,
                        concurrent_workers=WORKERS, batch_size=WORKERS * 12)
+
+    threading.Thread(target=startup_draft_audit, args=(valid_token,),
+                     daemon=True, name="voltigo-draft-audit").start()
 
     if RUN:
         threading.Thread(target=pilot_fee_check, args=(valid_token,),
