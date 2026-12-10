@@ -20,7 +20,7 @@ from html.parser import HTMLParser
 import requests
 from flask import jsonify, render_template_string
 
-from catalog import db, meta, setmeta
+from catalog import db, meta, setmeta, refresh_ready
 from draft_repair import run_repair
 from saleplan import API, ACCEPT, valid_gtin, decimal_value, stock_value, simulated_price, allegro_get
 
@@ -339,8 +339,9 @@ def try_draft(token, product):
         }
     }
     desc = supplier_description(details)
-    if desc:
-        body["description"] = desc
+    if not desc:
+        return "blocked", "", price, "Brak poprawnego opisu HomeScreen"
+    body["description"] = desc
     res = requests.post(API + "/sale/product-offers", json=body,
                         headers={"Authorization": f"Bearer {token}",
                                  "Accept": ACCEPT, "Content-Type": ACCEPT,
@@ -425,7 +426,7 @@ def claim_products(max_batch):
                           AND (julianday('now') - julianday(q.updated_at))*86400 >= 43200)
                       OR (q.status='retry' AND COALESCE(q.attempted_count,0) < 6
                           AND (julianday('now') - julianday(q.updated_at))*86400 >= 120))
-               GROUP BY p.sku ORDER BY MIN(p.ordinal) LIMIT ?""",
+               GROUP BY p.sku ORDER BY CASE WHEN q.sku IS NULL THEN 0 ELSE 1 END, MIN(p.ordinal) LIMIT ?""",
             (max_batch,)).fetchall()
         when = now_iso()
         c.executemany(
@@ -465,6 +466,9 @@ def run_worker(valid_token):
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="offer") as pool:
             batches = 0
             while True:
+                if not refresh_ready():
+                    time.sleep(15)
+                    continue
                 with db() as c:
                     stats = current_stats(c)
                     if stats["draft_count"] >= MAX_DRAFTS:
