@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
+from allegro_throttle import install as install_allegro_throttle
+install_allegro_throttle()
 from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
 
 CLIENT_ID = os.getenv("ALLEGRO_CLIENT_ID", "").strip()
