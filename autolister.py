@@ -312,6 +312,10 @@ def try_draft(token, product):
 
     existing, current = get_existing_offer(token, sku)
     if existing:
+        if current == "ACTIVE":
+            return "active", existing, price, current
+        if current in ("INACTIVE", "ENDED"):
+            return "ready", existing, price, "Ponowna kontrola istniejącej oferty: " + current
         return "existing", existing, price, current
 
     details = supplier_details(product)
@@ -411,6 +415,7 @@ def claim_products(max_batch):
                LEFT JOIN allegro_queue q ON q.sku=p.sku
                WHERE p.sku IS NOT NULL AND p.sku!=''
                  AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL) >= 1
+                 AND (q.offer_id IS NULL OR q.offer_id='')
                  AND (q.sku IS NULL
                       OR (q.status='blocked' AND q.reason='Stan poniżej 2 sztuk')
                       OR (q.status='blocked' AND q.reason IN
@@ -454,7 +459,8 @@ def run_worker(valid_token):
         with db() as c:
             init_queue(c)
             # All "processing" work belonged to the previous stopped container.
-            c.execute("DELETE FROM allegro_queue WHERE status='processing'")
+            c.execute("UPDATE allegro_queue SET status='retry',updated_at=datetime('now','-5 minutes') "
+                      "WHERE status='processing' AND (offer_id IS NULL OR offer_id='')")
             c.commit()
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="offer") as pool:
             batches = 0
@@ -696,6 +702,24 @@ def register_autolister(app, protected, valid_token):
             ).rowcount
             setmeta(c, "allegro_name_rematch_version", "supplier_identity_v3")
             print("VOLTIGO_BLOCKERS: REQUEUED_NAME_MISMATCH", requeued, flush=True)
+        if meta(c, "voltigo_recovery_round", "") != "all_20261210_v1":
+            c.execute("""CREATE TABLE IF NOT EXISTS voltigo_recovery_history AS
+                         SELECT sku,offer_id,status,reason,updated_at,attempted_count
+                         FROM allegro_queue WHERE 0""")
+            c.execute("""INSERT INTO voltigo_recovery_history
+                         SELECT sku,offer_id,status,reason,updated_at,attempted_count
+                         FROM allegro_queue
+                         WHERE status IN ('blocked','retry','draft','hold','ended','existing')""")
+            old = c.execute("""UPDATE allegro_queue SET status='retry', attempted_count=0,
+                              updated_at=datetime('now','-10 minutes')
+                              WHERE status IN ('blocked','retry','draft','hold','ended','existing')
+                              AND (offer_id IS NULL OR offer_id='')""").rowcount
+            existing = c.execute("""UPDATE allegro_queue SET status='ready',
+                              updated_at=datetime('now','-10 minutes')
+                              WHERE status IN ('blocked','retry','draft','hold','ended','existing')
+                              AND offer_id IS NOT NULL AND offer_id!=''""").rowcount
+            setmeta(c, "voltigo_recovery_round", "all_20261210_v1")
+            print("VOLTIGO_RECOVERY: REQUEUED " + json.dumps({"new_lookup":old,"existing_offer":existing}),flush=True)
         c.commit()
         blocked_summary = c.execute(
             """SELECT COALESCE(NULLIF(reason,''),'(bez powodu)') AS reason,COUNT(*) AS count
@@ -733,8 +757,8 @@ def register_autolister(app, protected, valid_token):
                      daemon=True, name="voltigo-draft-audit").start()
 
     if RUN:
-        threading.Thread(target=run_repair, args=(valid_token, non_blocking_product_search, supplier_details),
-                         daemon=True, name="voltigo-verify-draft-repairs").start()
+        # Recovery publisher now owns repairs; avoid overlapping writes to productSet.
+        # Prior repair journal remains intact for audit.
         threading.Thread(target=pilot_fee_check, args=(valid_token,),
                          daemon=True, name="voltigo-pilot-fee-preview").start()
         threading.Thread(target=run_worker, args=(valid_token,),
