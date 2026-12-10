@@ -1,7 +1,7 @@
 name: Voltigo bulk safety tests
 on:
   push:
-    branches: [voltigo-recovery-all-v1]
+    branches: [voltigo-recovery-all-v1, voltigo-fast-publication-v1]
 permissions:
   contents: read
 jobs:
