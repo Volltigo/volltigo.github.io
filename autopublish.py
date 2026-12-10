@@ -609,4 +609,7 @@ def ensure_publish_workers(valid_token):
 
 
 def start(valid_token):
-    ensure_publish_workers(valid_token)
+    if ENABLED:
+        from watchdog import register
+        register("voltigo-safe-publisher", run_publisher, (valid_token,))
+        register("voltigo-publication-verifier", verify_activations, (valid_token,))
