@@ -197,7 +197,7 @@ def reconcile(token, c, row):
             if not verify_saved(token, c, row, row["producer_id"]) and time.time() - row["tried_at"] >= 1200:
                 finish(c, oid, "readback_unconfirmed")
                 log("READBACK_UNCONFIRMED", offer_id=oid)
-        elif status in ("ERROR", "FAILED", "FAILURE"):
+        elif status in ("ERROR", "FAIL", "FAILED", "FAILURE"):
             finish(c, oid, "task_failed")
             log("TASK_FAILED", offer_id=oid)
         elif time.time() - row["tried_at"] >= 1200:
