@@ -21,6 +21,7 @@ import requests
 from flask import jsonify, render_template_string
 
 from catalog import db, meta, setmeta
+from draft_repair import run_repair
 from saleplan import API, ACCEPT, valid_gtin, decimal_value, stock_value, simulated_price, allegro_get
 
 RUN = os.getenv("VOLTIGO_AUTO_DRAFTS", "0") == "1"
@@ -633,6 +634,8 @@ def register_autolister(app, protected, valid_token):
                      daemon=True, name="voltigo-draft-audit").start()
 
     if RUN:
+        threading.Thread(target=run_repair, args=(valid_token, non_blocking_product_search, supplier_details),
+                         daemon=True, name="voltigo-verify-draft-repairs").start()
         threading.Thread(target=pilot_fee_check, args=(valid_token,),
                          daemon=True, name="voltigo-pilot-fee-preview").start()
         threading.Thread(target=run_worker, args=(valid_token,),
