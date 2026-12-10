@@ -34,6 +34,8 @@ RETURN_ID = os.getenv("ALLEGRO_RETURN_POLICY_ID", "").strip()
 COMPLAINT_ID = os.getenv("ALLEGRO_COMPLAINT_POLICY_ID", "").strip()
 WORKER_LOCK = threading.Lock()
 COUNTERS = {"active": False, "latest": "", "total_requests": 0}
+_DRAFT_THREAD = None
+_DRAFT_START_LOCK = threading.Lock()
 TEMPLATE = '''<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Voltigo — automatyzacja Allegro</title>
 <style>body{background:#0d1624;color:#edf6ff;font:16px system-ui;margin:0;padding:16px}main{max-width:760px;margin:auto}h1{font-size:29px}
 section{padding:18px;margin:12px 0;background:#19283b;border:1px solid #33506b;border-radius:14px}.muted{color:#abc2d7}.big{font-size:28px;font-weight:800}
@@ -720,6 +722,19 @@ def startup_draft_audit(valid_token):
         print("VOLTIGO_DRAFT_AUDIT ERROR " + type(exc).__name__, flush=True)
 
 
+def ensure_draft_worker(valid_token):
+    global _DRAFT_THREAD
+    if not RUN:
+        return False
+    with _DRAFT_START_LOCK:
+        if _DRAFT_THREAD is not None and _DRAFT_THREAD.is_alive():
+            return False
+        _DRAFT_THREAD = threading.Thread(target=run_worker, args=(valid_token,),
+                                         daemon=True, name="voltigo-automatic-drafts")
+        _DRAFT_THREAD.start()
+        return True
+
+
 def register_autolister(app, protected, valid_token):
     with db() as c:
         init_queue(c)
@@ -804,5 +819,4 @@ def register_autolister(app, protected, valid_token):
         # Prior repair journal remains intact for audit.
         threading.Thread(target=pilot_fee_check, args=(valid_token,),
                          daemon=True, name="voltigo-pilot-fee-preview").start()
-        threading.Thread(target=run_worker, args=(valid_token,),
-                         daemon=True, name="voltigo-automatic-drafts").start()
+        ensure_draft_worker(valid_token)
