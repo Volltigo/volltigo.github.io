@@ -377,24 +377,49 @@ def run_publisher(valid_token):
         print("VOLTIGO_BULK: STOP", flush=True)
 
 
+def reconcile_publication_status(token):
+    """Read actual Allegro statuses in pages, never infer from a missing row."""
+    seen = 0
+    for status in ("ACTIVE", "ENDED"):
+        offset = 0
+        while True:
+            code, payload = allegro_get(token, "/sale/offers",
+                                        {"publication.status": status, "limit": 1000, "offset": offset})
+            if code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("offers"), list):
+                print("VOLTIGO_BULK: RECONCILE_RETRY", status, code, flush=True)
+                return seen
+            offers = payload["offers"]
+            updates = []
+            for offer in offers:
+                oid = str(offer.get("id") or "")
+                sku = str((offer.get("external") or {}).get("id") or "")
+                if not oid or not sku or (offer.get("publication") or {}).get("status") != status:
+                    continue
+                updates.append((status.lower(), "Potwierdzony status Allegro: " + status, oid, sku))
+            if updates:
+                with db() as c:
+                    c.executemany("UPDATE allegro_queue SET status=?,reason=?,updated_at=datetime('now') "
+                                  "WHERE offer_id=? AND sku=? AND status IN ('active','activating') AND status!=?",
+                                  [(state, reason, oid, sku, state) for state, reason, oid, sku in updates])
+                    seen += c.total_changes
+                    c.commit()
+            if len(offers) < 1000:
+                break
+            offset += len(offers)
+            if offset >= 200000:
+                break
+    return seen
+
+
 def verify_activations(valid_token):
     time.sleep(25)
     while True:
         try:
             token = valid_token()
             if token:
-                with db() as c:
-                    rows = c.execute(
-                        "SELECT sku,offer_id FROM allegro_queue WHERE status='activating' LIMIT 100"
-                    ).fetchall()
-                for r in rows:
-                    code, offer = allegro_get(token, "/sale/product-offers/" + r["offer_id"])
-                    if code == 200 and (offer.get("publication") or {}).get("status") == "ACTIVE":
-                        with db() as c:
-                            c.execute("UPDATE allegro_queue SET status='active',reason=? WHERE sku=?",
-                                      ("Potwierdzone ACTIVE", r["sku"]))
-                            c.commit()
-            time.sleep(60)
+                changed = reconcile_publication_status(token)
+                print("VOLTIGO_BULK: RECONCILED", changed, flush=True)
+            time.sleep(90)
         except Exception as exc:
             print("VOLTIGO_PUBLISH: CHECK_RETRY", str(exc)[:130], flush=True)
             time.sleep(60)
