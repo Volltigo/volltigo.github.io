@@ -725,7 +725,7 @@ def register_autolister(app, protected, valid_token):
         init_queue(c)
         # Re-evaluate once after upgrading matching; keep records and existing offer IDs intact.
         # Only offers with no Allegro ID and a prior title-mismatch block are requeued.
-        if meta(c, "allegro_name_rematch_version", "") != "supplier_identity_v3":
+        if meta(c, "allegro_name_rematch_version", "") != "supplier_identity_v4":
             requeued = c.execute(
                 """UPDATE allegro_queue SET status='retry',attempted_count=0,
                    updated_at=datetime('now','-5 minutes')
@@ -737,8 +737,14 @@ def register_autolister(app, protected, valid_token):
                      ORDER BY CASE WHEN q.reason='EAN wskazuje kilka podobnych produktów' THEN 0 ELSE 1 END,
                        p.ordinal)"""
             ).rowcount
-            setmeta(c, "allegro_name_rematch_version", "supplier_identity_v3")
+            setmeta(c, "allegro_name_rematch_version", "supplier_identity_v4")
             print("VOLTIGO_BLOCKERS: REQUEUED_NAME_MISMATCH", requeued, flush=True)
+            c.execute("""UPDATE allegro_queue SET status='ready',updated_at=datetime('now','-2 days')
+                         WHERE offer_id IS NOT NULL AND offer_id!='' AND status='hold'
+                         AND (reason LIKE 'Niepotwierdzona zgodność produktu z HomeScreen:%'
+                              OR reason='Nazwa niezgodna z katalogiem Allegro'
+                              OR reason='EAN wskazuje kilka podobnych produktów')""")
+            c.commit()
         if meta(c, "voltigo_recovery_round", "") != "all_20261210_v1":
             c.execute("""CREATE TABLE IF NOT EXISTS voltigo_recovery_history AS
                          SELECT sku,offer_id,status,reason,updated_at,attempted_count
