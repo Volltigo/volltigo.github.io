@@ -17,7 +17,7 @@ from pricing import pricing_ready
 from saleplan import allegro_get
 
 STATUSES = ("ACTIVE", "ACTIVATING", "INACTIVE", "ENDED")
-REFRESH_SECONDS = 300
+REFRESH_SECONDS = 60
 LOCK = threading.Lock()
 STATE = {"running": False, "latest_error": "", "last_attempt": None}
 
@@ -71,7 +71,7 @@ try{
  el('pricing').textContent='Kontrola cen: '+(q.pricing_ready?'gotowa':'wymaga konfiguracji')+
    ' ('+(q.pricing_note||'—')+')';
  el('details').textContent=JSON.stringify({statusy_kolejki:q.queue_status,
-   powody_bledow:q.blocked_reasons,ostatni_blad_monitora:a.error||null},null,2);
+   powody_bledow:q.blocked_reasons,nadzor:d.watchdog,ostatni_blad_monitora:a.error||null},null,2);
  el('refresh').disabled=Boolean(d.running);
 }catch(e){el('message').textContent=e.message}
 }
@@ -84,7 +84,7 @@ try{const r=await fetch('/api/monitor/refresh',{method:'POST',
 }catch(e){el('message').textContent=e.message}
 setTimeout(load,1500);
 }
-load();setInterval(load,15000);
+load();setInterval(load,5000);
 </script></body></html>
 """
 
@@ -196,7 +196,8 @@ def register_monitoring(app, protected, valid_token):
     def monitor_status():
         snapshot = stored_snapshot()
         snapshot["error"] = STATE["latest_error"] or snapshot.get("error")
-        return jsonify(allegro=snapshot, local=local_stats(),
+        from watchdog import snapshot as watchdog_snapshot
+        return jsonify(allegro=snapshot, local=local_stats(), watchdog=watchdog_snapshot(),
                        running=STATE["running"],
                        last_attempt=STATE["last_attempt"],
                        refresh_interval_seconds=REFRESH_SECONDS)
@@ -216,5 +217,5 @@ def register_monitoring(app, protected, valid_token):
             refresh_snapshot(valid_token)
             time.sleep(REFRESH_SECONDS)
 
-    threading.Thread(target=scheduler, daemon=True,
-                     name="voltigo-allegro-monitor").start()
+    from watchdog import register
+    register("voltigo-allegro-monitor", scheduler)
