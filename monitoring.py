@@ -137,6 +137,26 @@ def stored_snapshot():
         return {"counts": {}, "fetched_at": None, "error": "Błędny zapis monitoringu"}
 
 
+def live_price_sample(token):
+    """Read published prices directly from the seller API; no offer writes."""
+    code, body = allegro_get(token, "/sale/offers", {"publication.status":"ACTIVE","limit":10})
+    if code != 200:
+        return None
+    sample = []
+    with db() as c:
+        for offer in body.get("offers") or []:
+            oid = str(offer.get("id") or "")
+            sku = str((offer.get("external") or {}).get("id") or "")
+            price = (offer.get("sellingMode") or {}).get("price") or {}
+            if not oid or not price.get("amount") or (offer.get("publication") or {}).get("status") != "ACTIVE":
+                continue
+            row = c.execute("SELECT ean,name FROM products WHERE sku=? LIMIT 1",(sku,)).fetchone() if sku else None
+            sample.append({"id":oid,"sku":sku,"ean":str(row["ean"] or "") if row else "",
+                           "name":str(offer.get("name") or (row["name"] if row else "")),
+                           "price":str(price["amount"]),"currency":str(price.get("currency") or "")})
+    return sample
+
+
 def fetch_allegro_totals(valid_token):
     token = valid_token()
     if not token:
@@ -166,6 +186,15 @@ def refresh_snapshot(valid_token):
             setmeta(c, "monitor_allegro_snapshot", json.dumps(snapshot))
             c.commit()
         STATE["latest_error"] = ""
+        if not STATE.get("price_sample_logged"):
+            try:
+                token = valid_token()
+                sample = live_price_sample(token) if token else None
+                if sample:
+                    print("VOLTIGO_LIVE_PRICES: " + json.dumps(sample,ensure_ascii=False),flush=True)
+                    STATE["price_sample_logged"] = True
+            except Exception as exc:
+                print("VOLTIGO_LIVE_PRICES: ERROR " + type(exc).__name__,flush=True)
         local = local_stats()
         print("VOLTIGO_MONITOR: SNAPSHOT " + json.dumps({
             "checked_at": snapshot["fetched_at"],
