@@ -26,6 +26,8 @@ WORKERS = max(1, min(24, int(os.getenv("VOLTIGO_PUBLISH_WORKERS", "16"))))
 MAX_PUBLISH = max(1, min(60000, int(os.getenv("VOLTIGO_PUBLISH_MAX", "60000"))))
 BATCH_SIZE = max(1, min(1000, int(os.getenv("VOLTIGO_PUBLICATION_BATCH", "1000"))))
 GUARD = threading.Lock()
+PRODUCER_GUARD = threading.Lock()
+PRODUCER_CACHE = {}
 COUNTERS = {"active": False, "latest": ""}
 
 
@@ -94,12 +96,21 @@ def repair_catalog_data(token, offer, item, pid, detail, sku, publication):
     safety_missing = "SAFETY_INFO_NOT_DEFINED" in codes
     # Build writable product reference. Preserve quantity, existing safety and offer-level fields.
     ref = {"product":{"id":pid}}
+    original_product = item.get("product") or {}
+    for key in ("parameters",):
+        if original_product.get(key):
+            ref["product"][key] = original_product[key]
     for key in ("quantity","responsibleProducer","responsiblePerson","safetyInformation","marketedBeforeGPSRObligation"):
         if item.get(key) is not None:
             ref[key] = item[key]
     changed = False
     if producer_missing and str(detail.get("manufacturer_name") or "").strip().casefold()=="3mk":
-        producer = producer_id(token)
+        with PRODUCER_GUARD:
+            producer = PRODUCER_CACHE.get("3mk")
+            if not producer:
+                producer = producer_id(token)
+                if producer:
+                    PRODUCER_CACHE["3mk"] = producer
         if producer:
             ref["responsibleProducer"]={"type":"ID","id":producer}
             changed=True
