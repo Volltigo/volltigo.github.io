@@ -23,6 +23,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DB_PATH = DATA_DIR / "voltigo_catalog.sqlite3"
 FEED_URL = os.getenv("HOMESCREEN_CSV_URL", "").strip()
 SYNC_HOURS = max(1, int(os.getenv("HOMESCREEN_SYNC_HOURS", "6")))
+REFRESH_ID = os.getenv("VOLTIGO_CATALOG_REFRESH_ID", "").strip()
 STATE_LOCK = threading.Lock()
 STATE = {"running": False, "processed": 0, "started": None, "error": None, "last_attempt_ts": 0}
 
@@ -163,6 +164,14 @@ def import_catalog():
         setmeta(conn, "count", count)
         setmeta(conn, "last_success", now_iso())
         setmeta(conn, "columns", json.dumps(rows.fieldnames, ensure_ascii=False))
+        if REFRESH_ID and meta(conn, "forced_refresh_id") != REFRESH_ID:
+            # Keep all existing offer IDs; retry only current supplier SKUs with no linked offer.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='allegro_queue'").fetchone():
+                conn.execute("""UPDATE allegro_queue SET status='retry',attempted_count=0,
+                    updated_at=datetime('now','-5 minutes')
+                    WHERE (offer_id IS NULL OR offer_id='') AND status IN ('blocked','retry','hold','processing')
+                    AND EXISTS (SELECT 1 FROM products p WHERE p.sku=allegro_queue.sku)""")
+            setmeta(conn, "forced_refresh_id", REFRESH_ID)
         conn.commit()
         print("VOLTIGO_CATALOG: COMPLETE", count, flush=True)
         with STATE_LOCK:
@@ -204,6 +213,13 @@ def sync_start():
     return True
 
 
+def refresh_ready():
+    if not REFRESH_ID:
+        return True
+    with db() as c:
+        return meta(c, "forced_refresh_id") == REFRESH_ID
+
+
 def scheduler():
     while True:
         try:
@@ -216,7 +232,7 @@ def scheduler():
             with STATE_LOCK:
                 running = STATE["running"]
                 retry_allowed = time.time() - STATE["last_attempt_ts"] >= 3600
-            if overdue and not running and retry_allowed:
+            if (overdue or not refresh_ready()) and not running and retry_allowed:
                 sync_start()
         except Exception as exc:
             app_log_error(exc)
@@ -256,6 +272,11 @@ def register_catalog(app, protected):
     initial = db()
     initial.close()
     repair_catalog_fields()
+    if not refresh_ready():
+        # Import now, before the draft and publication threads start.
+        with STATE_LOCK:
+            STATE["last_attempt_ts"] = time.time()
+        import_catalog()
 
     @app.get("/catalog")
     @protected
