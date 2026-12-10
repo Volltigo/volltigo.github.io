@@ -65,6 +65,17 @@ class BulkTest(unittest.TestCase):
         self.assertEqual(len(candidates),32)
         self.assertEqual(self.counts(),{"checking":32,"ready":969})
 
+    def test_pipeline_bounds_verified_backlog_and_total_capacity(self):
+        with self.connect() as c:
+            c.execute("UPDATE allegro_queue SET status='ready'")
+            c.execute("UPDATE allegro_queue SET status='active' WHERE sku='0'")
+            c.execute("UPDATE allegro_queue SET status='batch_ready' WHERE sku IN ('1','2')")
+            c.execute("UPDATE allegro_queue SET status='checking' WHERE sku='3'")
+            with patch.object(bulk,"REVIEW_BATCH_SIZE",4),patch.object(bulk,"MAX_PUBLISH",100):
+                self.assertEqual(bulk.review_capacity(c),5)
+            with patch.object(bulk,"REVIEW_BATCH_SIZE",4),patch.object(bulk,"MAX_PUBLISH",6):
+                self.assertEqual(bulk.review_capacity(c),2)
+
     def test_rolling_publication_budget(self):
         with patch.object(bulk,"HOURLY_LIMIT",40):
             first=bulk.reserve_batch(30)
