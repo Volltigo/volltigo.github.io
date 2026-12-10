@@ -313,7 +313,6 @@ def claim_batch(n):
                WHERE (status='ready' OR (status IN ('draft','hold','ended','existing')
                        AND julianday('now')-julianday(updated_at)>=1))
                AND offer_id IS NOT NULL AND offer_id!=''
-               AND NOT EXISTS (SELECT 1 FROM allegro_queue z WHERE z.offer_id=allegro_queue.offer_id AND z.sku!=allegro_queue.sku)
                ORDER BY CASE WHEN status='ready' AND COALESCE(reason,'')='' THEN 0 ELSE 1 END, updated_at ASC LIMIT ?""", (n,)
         ).fetchall()
         c.executemany("UPDATE allegro_queue SET status='checking' WHERE sku=?",
