@@ -25,9 +25,10 @@ from draft_repair import run_repair
 from saleplan import API, ACCEPT, valid_gtin, decimal_value, stock_value, simulated_price, allegro_get
 
 RUN = os.getenv("VOLTIGO_AUTO_DRAFTS", "0") == "1"
-MAX_DRAFTS = max(1, min(100000, int(os.getenv("VOLTIGO_AUTO_DRAFT_LIMIT", "100"))))
+MAX_DRAFTS = max(1, min(20000, int(os.getenv("VOLTIGO_AUTO_DRAFT_LIMIT", "20000"))))
 DELAY_SECONDS = max(0.1, min(30.0, float(os.getenv("VOLTIGO_AUTO_DRAFT_DELAY_SECONDS", "0.5"))))
-WORKERS = max(1, min(12, int(os.getenv("VOLTIGO_DRAFT_WORKERS", "8"))))
+WORKERS = max(1, min(24, int(os.getenv("VOLTIGO_DRAFT_WORKERS", "16"))))
+DRAFT_BATCH = 1000
 SHIPPING_ID = os.getenv("ALLEGRO_SHIPPING_RATE_ID", "").strip()
 RETURN_ID = os.getenv("ALLEGRO_RETURN_POLICY_ID", "").strip()
 COMPLAINT_ID = os.getenv("ALLEGRO_COMPLAINT_POLICY_ID", "").strip()
@@ -467,7 +468,18 @@ def run_worker(valid_token):
                 if not token:
                     print("VOLTIGO_BATCH: NEEDS_ALLEGRO_AUTH", flush=True)
                     break
-                products = claim_products(WORKERS * 12)
+                code, count_info = allegro_get(token, "/sale/offers", {"publication.status":"INACTIVE","limit":1})
+                total = count_info.get("totalCount") if code == 200 and isinstance(count_info,dict) else None
+                if isinstance(total,bool) or not isinstance(total,int) or total < 0:
+                    print("VOLTIGO_BATCH: DRAFT_COUNT_RETRY", code, flush=True)
+                    time.sleep(60)
+                    continue
+                capacity = min(DRAFT_BATCH, max(0, MAX_DRAFTS - total - 50))
+                if capacity == 0:
+                    print("VOLTIGO_BATCH: WAIT_DRAFT_CAPACITY", total, flush=True)
+                    time.sleep(60)
+                    continue
+                products = claim_products(capacity)
                 if not products:
                     # Keep scanning for refreshed HomeScreen stock and retry rows.
                     # Never create duplicates: each SKU is reserved in SQLite first.
@@ -715,7 +727,7 @@ def register_autolister(app, protected, valid_token):
         return jsonify(stats=stats, blocked_reasons=[dict(x) for x in blocked_reasons],
                        latest=[dict(x) for x in latest], worker_active=worker_state["active"],
                        limit=MAX_DRAFTS, safe_mode="INACTIVE", delay_seconds=DELAY_SECONDS,
-                       concurrent_workers=WORKERS, batch_size=WORKERS * 12)
+                       concurrent_workers=WORKERS, batch_size=DRAFT_BATCH)
 
     threading.Thread(target=startup_draft_audit, args=(valid_token,),
                      daemon=True, name="voltigo-draft-audit").start()
