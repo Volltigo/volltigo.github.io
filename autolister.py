@@ -169,6 +169,89 @@ def _cross_check_mpn(token, exact, mpn, product_name, brand):
     return matches[0]["id"]
 
 
+
+def _catalog_values(data, names, ids=()):
+    wanted = {_mpn_key(x) for x in names}
+    values = []
+    for p in (data.get("parameters") or []):
+        if not isinstance(p, dict):
+            continue
+        if str(p.get("id")) not in ids and _mpn_key(p.get("name")) not in wanted:
+            continue
+        vals = p.get("values") or []
+        if isinstance(vals, list):
+            values.extend(str(v) for v in vals if isinstance(v, (str, int)))
+    return values
+
+
+def _identity_conflict(source_title, catalog_title, mpn):
+    # Reject conflicting explicit colours, model numbers, capacities and sizes.
+    # Additional tokens in only one title do not by themselves prove a mismatch.
+    def tokens(title):
+        text = re.sub(re.escape(str(mpn)), " ", str(title), flags=re.I) if mpn else str(title)
+        return set(re.findall(r"[^\W_]+", text.casefold()))
+    a, b = tokens(source_title), tokens(catalog_title)
+    colors = (
+        {"czarny","czarna","czarne","black"}, {"biały","biała","białe","white"},
+        {"czerwony","czerwona","czerwone","red"}, {"niebieski","niebieska","blue"},
+        {"zielony","zielona","green"}, {"różowy","różowa","pink"},
+        {"szary","szara","grey","gray"}, {"fioletowy","fioletowa","purple"},
+        {"żółty","żółta","yellow"}, {"złoty","złota","gold"},
+        {"srebrny","srebrna","silver"}, {"przezroczysty","przezroczysta","transparent","clear"}
+    )
+    ca = {i for i,v in enumerate(colors) if a & v}
+    cb = {i for i,v in enumerate(colors) if b & v}
+    if ca and cb and ca.isdisjoint(cb):
+        return True
+    nums = lambda ts: {t for t in ts if any(ch.isdigit() for ch in t)}
+    na, nb = nums(a), nums(b)
+    if na and nb and not (na <= nb or nb <= na):
+        return True
+    variants = {"pro","max","plus","mini","ultra","lite","fe","se"}
+    # If both list modifiers, neither may contradict the other.
+    va, vb = a & variants, b & variants
+    return bool(va and vb and va != vb)
+
+
+def _supplier_identity_match(token, exact, gtin, mpn, brand, source_title):
+    # A title mismatch can be overridden only by independently confirmed
+    # supplier identifiers. Never create a new catalogue product here.
+    mk, bk = _mpn_key(mpn), _mpn_key(brand)
+    if not exact or len(mk) < 3 or len(bk) < 2:
+        return None
+    code, by_mpn = _lookup_product_candidates(token, mpn, "MPN")
+    if code != 200:
+        return None
+    common = [x for x in exact if x["id"] in {m["id"] for m in by_mpn}]
+    if len(common) != 1:
+        return None
+    chosen = common[0]
+    code, detail = allegro_get(token, "/sale/products/" + str(chosen["id"]))
+    if code in (408, 425, 429) or code >= 500:
+        raise requests.HTTPError("Przejściowy błąd danych katalogowych HTTP " + str(code))
+    if code != 200 or str(detail.get("id")) != str(chosen["id"]):
+        return None
+    eans = _catalog_values(detail, ("EAN","GTIN","EAN (GTIN)","Kod EAN"), ("225693",))
+    if str(detail.get("ean") or ""):
+        eans.append(str(detail["ean"]))
+    if eans and str(gtin) not in {re.sub(r"\D","",v) for v in eans}:
+        return None
+    codes = _catalog_values(detail, ("Kod producenta","MPN","Numer katalogowy producenta","Manufacturer code","Kod produktu"))
+    if codes and mk not in {_mpn_key(x) for x in codes}:
+        return None
+    brands = _catalog_values(detail, ("Marka","Producent","Brand","Manufacturer"))
+    if brands and bk not in {_mpn_key(x) for x in brands}:
+        return None
+    catalog_name = str(detail.get("name") or chosen.get("name") or "")
+    if not brands and bk not in _mpn_key(catalog_name):
+        return None
+    if _identity_conflict(source_title, catalog_name, mpn):
+        return None
+    # Both independent searches returned the same product and manufacturer
+    # and variant evidence did not contradict the supplier's data.
+    return str(chosen["id"])
+
+
 def non_blocking_product_search(token, gtin, product_name, mpn="", brand=""):
     code, exact = _lookup_product_candidates(token, gtin, "GTIN")
     if code != 200:
@@ -185,6 +268,10 @@ def non_blocking_product_search(token, gtin, product_name, mpn="", brand=""):
         return named["id"], ""
     matched = _cross_check_mpn(token, exact, mpn, product_name, brand)
     if matched:
+        return matched, ""
+    matched = _supplier_identity_match(token, exact, gtin, mpn, brand, product_name)
+    if matched:
+        print("VOLTIGO_SUPPLIER_IDENTITY: MATCHED", gtin, matched, flush=True)
         return matched, ""
     if best_score < 0.60:
         return None, "Nazwa niezgodna z katalogiem Allegro"
@@ -583,7 +670,7 @@ def register_autolister(app, protected, valid_token):
         init_queue(c)
         # Re-evaluate once after upgrading matching; keep records and existing offer IDs intact.
         # Only offers with no Allegro ID and a prior title-mismatch block are requeued.
-        if meta(c, "allegro_name_rematch_version", "") != "token_mpn_guard_v2":
+        if meta(c, "allegro_name_rematch_version", "") != "supplier_identity_v3":
             requeued = c.execute(
                 """UPDATE allegro_queue SET status='retry',attempted_count=0,
                    updated_at=datetime('now','-5 minutes')
@@ -593,9 +680,9 @@ def register_autolister(app, protected, valid_token):
                          'EAN wskazuje kilka podobnych produktów') AND (q.offer_id='' OR q.offer_id IS NULL)
                      AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL) >= 1
                      ORDER BY CASE WHEN q.reason='EAN wskazuje kilka podobnych produktów' THEN 0 ELSE 1 END,
-                       p.ordinal LIMIT 250)"""
+                       p.ordinal)"""
             ).rowcount
-            setmeta(c, "allegro_name_rematch_version", "token_model_guard_v1")
+            setmeta(c, "allegro_name_rematch_version", "supplier_identity_v3")
             print("VOLTIGO_BLOCKERS: REQUEUED_NAME_MISMATCH", requeued, flush=True)
         c.commit()
         blocked_summary = c.execute(
