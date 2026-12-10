@@ -66,7 +66,7 @@ a{color:#9edbff}.ok{color:#77f2ae}.warn{color:#fbd190}.two{display:grid;grid-tem
 <script>
 const el=(x)=>document.getElementById(x);
 async function req(path,method='GET',body){const r=await fetch(path,{method,headers:{"X-Requested-With":"Voltigo","Content-Type":"application/json","Accept":"application/json"},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok)throw Error(d.error||"HTTP "+r.status);return d}
-async function status(){try{const d=await req('/api/homescreen/status');el('status').textContent=d.configured?'Klucz API zapisany':'Klucz API jeszcze niepołączony';
+async function status(){try{const d=await req('/api/homescreen/status');el('status').textContent=d.ready?'Gotowy do obsługi zweryfikowanych paczek':d.configured?'Klucz API zapisany — automatyka oczekuje na ustawienia etykiet i paczek':'Klucz API jeszcze niepołączony';
 el('stats').textContent=JSON.stringify(d.stats,null,2);el('orders').textContent=JSON.stringify(d.orders,null,2);
 if(!window.filled){for(const [k,v] of Object.entries(d.settings||{})){const item=el(k);if(item){if(item.type==='checkbox')item.checked=!!v;else item.value=k==='parcel_profiles'?JSON.stringify(v||{},null,2):v||''}}window.filled=true}
 }catch(e){el('status').textContent=e.message}}
@@ -112,6 +112,7 @@ def ready(cfg):
     fields = ("firstname", "lastname", "address1", "postcode", "city", "vat_number")
     return (bool(api_key(cfg)) and bool(cfg.get("gdpr"))
             and bool(cfg.get("own_labels")) and bool(cfg.get("auto_send"))
+            and bool(cfg.get("parcel_profiles"))
             and all(address.get(k) for k in fields))
 
 
@@ -122,6 +123,7 @@ def init(conn):
         checked_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
     )""")
     conn.execute('''CREATE TABLE IF NOT EXISTS hs_label_jobs (allegro_id TEXT PRIMARY KEY, command_id TEXT NOT NULL, shipment_id TEXT, waybill TEXT, state TEXT NOT NULL)''')
+    conn.execute("CREATE TABLE IF NOT EXISTS hs_supplier_claims (allegro_id TEXT PRIMARY KEY, claimed_at TEXT NOT NULL)")
     conn.commit()
 
 
@@ -303,7 +305,7 @@ def shipment_input(token, order_id, order_data, cfg):
     if not any(fits(opt) for opt in (proposal.get("deliveryOptions") or [])):
         return None, "Brak zgodnej opcji dostawy dla zweryfikowanej paczki"
     data = {k:v for k,v in data.items() if k in {"deliveryMethodId","credentialsId","sender","receiver","insurance","additionalServices","additionalProperties"} and v is not None}
-    data.update({"packages":[dims], "labelFormat":"PDF", "referenceNumber":order_id})
+    data.update({"packages":[dims], "labelFormat":"PDF", "referenceNumber":order_id[:20]})
     return data, ""
 
 def label_job(token, order_id, order_data, cfg):
@@ -408,6 +410,10 @@ def bridge_one(token, order_id, cfg):
     # No retry after this commit — server crash or timeout may mean supplier
     # already created the order. Reconciliation must precede retry.
     with db() as c:
+        claim = c.execute("INSERT OR IGNORE INTO hs_supplier_claims(allegro_id,claimed_at) VALUES(?,?)",(order_id,now()))
+        c.commit()
+        if claim.rowcount != 1:
+            return "submitting"
         setjob(c, order_id, "submitting", "Wysłano zapytanie do HomeScreen")
     order_data["body"]["validate_only"] = False
     try:
@@ -445,7 +451,7 @@ def loop(valid_token):
             cfg = load_cfg()
             if not ready(cfg):
                 with THREAD:
-                    STATE["latest"] = "Oczekiwanie na klucz API, dane firmy, RODO i wybór dostawy"
+                    STATE["latest"] = "Oczekiwanie na klucz API, dane firmy, RODO, potwierdzenie etykiet i profile paczek"
                 time.sleep(POLL)
                 continue
             token = valid_token()
@@ -532,8 +538,22 @@ def register_homescreen(app, protected, valid_token):
         token = valid_token()
         if not token:
             return jsonify(ok=False, message="Brak autoryzacji Allegro")
-        code, data = allegro_get(token, "/shipment-management/delivery-services")
-        return jsonify(ok=code==200, http=code, services=len(data.get("deliveryServices") or []) if isinstance(data,dict) else 0)
+        scope = None
+        try:
+            part = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+            scopes = claims.get("scope") or claims.get("scp")
+            if isinstance(scopes, str):
+                scopes = scopes.split()
+            if isinstance(scopes, list):
+                scope = {"read":"allegro:api:shipments:read" in scopes, "write":"allegro:api:shipments:write" in scopes}
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass
+        try:
+            code, data = allegro_get(token, "/shipment-management/delivery-services")
+        except requests.RequestException:
+            return jsonify(ok=False, message="Błąd połączenia z Allegro", scopes=scope)
+        return jsonify(ok=code==200, http=code, scopes=scope, services=len(data.get("deliveryServices") or []) if isinstance(data,dict) else 0)
 
     @app.post("/api/homescreen/settings")
     @protected
