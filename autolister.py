@@ -253,30 +253,63 @@ def _supplier_identity_match(token, exact, gtin, mpn, brand, source_title):
     return str(chosen["id"])
 
 
+# Cache only verified identities for one hour, across draft and publishing workers.
+_IDENTITY_CACHE = {}
+_IDENTITY_LOCK = threading.Lock()
+
+
 def non_blocking_product_search(token, gtin, product_name, mpn="", brand=""):
+    gtin = str(gtin or "").strip()
+    if not valid_gtin(gtin):
+        return None, "Brak poprawnego EAN"
+    key = (gtin, _mpn_key(mpn), _mpn_key(brand), str(product_name))
+    with _IDENTITY_LOCK:
+        cached = _IDENTITY_CACHE.get(key)
+        if cached and time.monotonic() - cached[0] < 3600:
+            return cached[1], ""
     code, exact = _lookup_product_candidates(token, gtin, "GTIN")
     if code != 200:
         return None, "wyszukiwanie produktu HTTP " + str(code)
     if not exact:
         return None, "Brak produktu w katalogu Allegro"
-    scored = sorted(
-        ((_title_match_score(product_name, str(x.get("name", ""))), x)
-         for x in exact),
-        key=lambda pair: pair[0], reverse=True
-    )
-    best_score, named = scored[0]
-    if best_score >= 0.60 and (len(scored) == 1 or best_score - scored[1][0] >= 0.07):
-        return named["id"], ""
-    matched = _cross_check_mpn(token, exact, mpn, product_name, brand)
-    if matched:
-        return matched, ""
-    matched = _supplier_identity_match(token, exact, gtin, mpn, brand, product_name)
-    if matched:
-        print("VOLTIGO_SUPPLIER_IDENTITY: MATCHED", gtin, matched, flush=True)
-        return matched, ""
-    if best_score < 0.60:
-        return None, "Nazwa niezgodna z katalogiem Allegro"
-    return None, "EAN wskazuje kilka podobnych produktów"
+    exact = list({str(x["id"]): x for x in exact}.values())
+    mk, bk = _mpn_key(mpn), _mpn_key(brand)
+    # EAN is the primary key. MPN resolves multiple hits where available.
+    if len(exact) > 1 and len(mk) >= 3:
+        status, by_mpn = _lookup_product_candidates(token, mpn, "MPN")
+        if status == 200:
+            common = [x for x in exact if x["id"] in {m["id"] for m in by_mpn}]
+            if common:
+                exact = common
+    if len(exact) != 1:
+        return None, "EAN wskazuje kilka podobnych produktów"
+    chosen = exact[0]
+    pid = str(chosen["id"])
+    status, detail = allegro_get(token, "/sale/products/" + pid)
+    if status in (408, 425, 429) or status >= 500:
+        raise requests.HTTPError("Przejściowy błąd danych katalogowych HTTP " + str(status))
+    if status != 200 or str(detail.get("id")) != pid:
+        return None, "Brak potwierdzenia produktu Allegro"
+    eans = _catalog_values(detail, ("EAN","GTIN","EAN (GTIN)","Kod EAN"), ("225693",))
+    if detail.get("ean"):
+        eans.append(str(detail["ean"]))
+    if eans and gtin.lstrip("0") not in {re.sub(r"\D","",v).lstrip("0") for v in eans}:
+        return None, "Sprzeczny EAN w katalogu Allegro"
+    codes = _catalog_values(detail, ("Kod producenta","MPN","Numer katalogowy producenta","Manufacturer code","Kod produktu"))
+    if mk and codes and mk not in {_mpn_key(x) for x in codes}:
+        return None, "Sprzeczny kod producenta"
+    brands = _catalog_values(detail, ("Marka","Producent","Brand","Manufacturer"))
+    if bk and brands and bk not in {_mpn_key(x) for x in brands}:
+        return None, "Sprzeczna marka producenta"
+    # No similarity threshold on titles; retain a guard on explicit variant conflicts.
+    if _identity_conflict(product_name, str(detail.get("name") or chosen.get("name") or ""), mpn):
+        return None, "Sprzeczny wariant produktu"
+    with _IDENTITY_LOCK:
+        if len(_IDENTITY_CACHE) >= 25000:
+            _IDENTITY_CACHE.clear()
+        _IDENTITY_CACHE[key] = (time.monotonic(), pid)
+    return pid, ""
+
 
 def get_existing_offer(token, sku):
     code, body = allegro_get(token, "/sale/offers", {"external.id": sku, "limit": 1})
