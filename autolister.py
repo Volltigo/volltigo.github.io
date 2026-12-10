@@ -819,4 +819,5 @@ def register_autolister(app, protected, valid_token):
         # Prior repair journal remains intact for audit.
         threading.Thread(target=pilot_fee_check, args=(valid_token,),
                          daemon=True, name="voltigo-pilot-fee-preview").start()
-        ensure_draft_worker(valid_token)
+        from watchdog import register
+        register("voltigo-automatic-drafts", run_worker, (valid_token,))
