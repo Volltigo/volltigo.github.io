@@ -17,7 +17,8 @@ import requests
 
 from catalog import db, meta
 from saleplan import API, ACCEPT, allegro_get, decimal_value, simulated_price, stock_value
-from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID
+from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID, supplier_details, non_blocking_product_search
+from draft_repair import producer_id
 from pricing import profit_margin
 
 ENABLED = os.getenv("VOLTIGO_AUTO_PUBLISH", "0") == "1"
@@ -76,13 +77,69 @@ def patch(token, offer_id, values):
     return res.status_code
 
 
+def repair_catalog_data(token, offer, item, pid, detail, sku, publication):
+    """Refresh only verified catalog safety data; preserve current offer content."""
+    errors = (offer.get("validation") or {}).get("errors") or []
+    codes = {e.get("code") for e in errors if isinstance(e,dict)}
+    relevant = {"RESPONSIBLE_PRODUCER_NOT_SPECIFIED","RESPONSIBLE_PERSON_NOT_SPECIFIED",
+                "SAFETY_INFO_NOT_DEFINED","ConstraintViolationException.MissingRequiredParameters",
+                "ConstraintViolationException.GallerySize"}
+    if not codes.intersection(relevant):
+        return offer
+    status, product = allegro_get(token, "/sale/products/" + str(pid))
+    if status != 200 or str(product.get("id")) != str(pid):
+        return offer
+    safety = product.get("productSafety") or {}
+    producer_missing = "RESPONSIBLE_PRODUCER_NOT_SPECIFIED" in codes
+    safety_missing = "SAFETY_INFO_NOT_DEFINED" in codes
+    # Build writable product reference. Preserve quantity, existing safety and offer-level fields.
+    ref = {"product":{"id":pid}}
+    for key in ("quantity","responsibleProducer","responsiblePerson","safetyInformation","marketedBeforeGPSRObligation"):
+        if item.get(key) is not None:
+            ref[key] = item[key]
+    changed = False
+    if producer_missing and str(detail.get("manufacturer_name") or "").strip().casefold()=="3mk":
+        producer = producer_id(token)
+        if producer:
+            ref["responsibleProducer"]={"type":"ID","id":producer}
+            changed=True
+    if producer_missing and safety.get("responsibleProducer") and not ref.get("responsibleProducer"):
+        # Allegro automatically fills suggested global data from the product ID.
+        changed=True
+    if safety_missing and safety.get("safetyInformation") and not ref.get("safetyInformation"):
+        changed=True
+    # Do not invent EU representative, required parameters, photos or safety text.
+    if not changed:
+        return offer
+    payload={"productSet":[ref]}
+    for key in ("name","description","images","parameters"):
+        if offer.get(key) is not None:
+            payload[key]=offer[key]
+    oid=str(offer.get("id"))
+    code=patch(token,oid,payload)
+    if code not in (200,202):
+        return offer
+    time.sleep(3)
+    code,saved=allegro_get(token,"/sale/product-offers/"+oid)
+    if code!=200 or str(saved.get("id"))!=oid or (saved.get("external") or {}).get("id")!=str(sku)[:100]:
+        raise requests.RequestException("Readback GPSR not confirmed")
+    saved_set=saved.get("productSet") or []
+    if (len(saved_set)!=1 or (saved_set[0].get("product") or {}).get("id")!=pid
+            or (saved.get("publication") or {}).get("status")!=publication
+            or not isinstance(saved.get("validation"),dict)):
+        raise requests.RequestException("Readback GPSR inconsistent")
+    print("VOLTIGO_RECOVERY: GPSR_CHECK " + json.dumps({"sku":sku,"before":len(errors),
+        "after":len(saved["validation"].get("errors") or [])}),flush=True)
+    return saved
+
+
 def review_one(token, row):
     sku, offer_id = row["sku"], row["offer_id"]
     result = "hold"
     comment = ""
     with db() as c:
         source = c.execute(
-            "SELECT sku,name,ean,quantity,price FROM products WHERE sku=? LIMIT 1", (sku,)
+            "SELECT sku,name,ean,quantity,price,payload FROM products WHERE sku=? LIMIT 1", (sku,)
         ).fetchone()
         last = meta(c, "last_success", "")
     if not source or not last:
@@ -108,10 +165,34 @@ def review_one(token, row):
     publication = (offer.get("publication") or {}).get("status")
     if publication == "ACTIVE":
         return "active", "Oferta już aktywna", offer_id
-    if publication != "INACTIVE":
+    if publication not in ("INACTIVE", "ENDED"):
         return "hold", "Nieprawidłowy status: " + str(publication), offer_id
-    if (offer.get("validation") or {}).get("errors"):
-        return "draft", task_error({"errors": offer["validation"]["errors"]}), offer_id
+    if publication == "ENDED":
+        ended_by = (offer.get("publication") or {}).get("endedBy")
+        if ended_by not in ("EMPTY_STOCK", "USER", "EXPIRATION"):
+            return "hold", "Przyczyna zakończenia wymaga sprawdzenia: " + str(ended_by), offer_id
+    detail = supplier_details(dict(source))
+    product_set = offer.get("productSet") or []
+    if len(product_set) != 1:
+        return "hold", "Niepotwierdzony zestaw produktowy", offer_id
+    item = product_set[0]
+    pid = (item.get("product") or {}).get("id")
+    matched, why = non_blocking_product_search(token, str(source["ean"] or ""), str(source["name"] or ""),
+        str(detail.get("mpn") or ""), str(detail.get("manufacturer_name") or ""))
+    if not pid or matched != pid:
+        return "hold", "Niepotwierdzona zgodność produktu z HomeScreen: " + str(why or ""), offer_id
+    # Prefer catalog-derived GPSR, not invented manufacturer or safety data.
+    validation = offer.get("validation")
+    if not isinstance(validation,dict):
+        return "hold", "Brak raportu walidacji Allegro", offer_id
+    problems = validation.get("errors") or []
+    if problems:
+        offer = repair_catalog_data(token, offer, item, pid, detail, sku, publication)
+        problems = (offer.get("validation") or {}).get("errors") or []
+        if not isinstance(offer.get("validation"),dict):
+            return "hold", "Brak potwierdzonej walidacji po poprawce", offer_id
+        if problems:
+            return "draft", task_error({"errors": problems}), offer_id
     delivery = (offer.get("delivery") or {}).get("shippingRates") or {}
     after = offer.get("afterSalesServices") or {}
     returned = (after.get("returnPolicy") or {}).get("id")
@@ -120,8 +201,19 @@ def review_one(token, row):
             or implied != COMPLAINT_ID):
         return "hold", "Niepotwierdzony cennik lub warunki sprzedaży", offer_id
     stock = int((offer.get("stock") or {}).get("available") or 0)
+    wanted_stock = min(10, qty)
     if stock < 1 or stock > qty:
-        return "hold", "Stan oferty wymaga korekty do stanu dostawcy", offer_id
+        code = patch(token, offer_id, {"stock": {"available": wanted_stock}})
+        if code not in (200, 202):
+            return "hold", "Korekta stanu nieudana: HTTP " + str(code), offer_id
+        time.sleep(2)
+        code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
+        if (code != 200 or str(offer.get("id")) != str(offer_id)
+                or (offer.get("external") or {}).get("id") != str(sku)[:100]
+                or (offer.get("publication") or {}).get("status") != publication
+                or (offer.get("stock") or {}).get("available") != wanted_stock
+                or (offer.get("validation") or {}).get("errors")):
+            return "hold", "Korekta stanu niepotwierdzona", offer_id
     selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
     if selling_price.get("currency") != "PLN":
         return "hold", "Waluta oferty nie jest PLN", offer_id
@@ -149,7 +241,7 @@ def review_one(token, row):
         selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
         if (code != 200 or decimal_value(selling_price.get("amount")) != desired
                 or selling_price.get("currency") != "PLN"
-                or (offer.get("publication") or {}).get("status") != "INACTIVE"
+                or (offer.get("publication") or {}).get("status") != publication
                 or (offer.get("category") or {}).get("id") != category
                 or (offer.get("validation") or {}).get("errors")):
             return "hold", "Cena lub stan oferty niepotwierdzone po zmianie", offer_id
@@ -188,7 +280,9 @@ def claim_batch(n):
         c.execute("BEGIN IMMEDIATE")
         records = c.execute(
             """SELECT sku,offer_id FROM allegro_queue
-               WHERE status='ready' AND offer_id IS NOT NULL AND offer_id!=''
+               WHERE (status='ready' OR (status IN ('draft','hold','ended','existing')
+                       AND julianday('now')-julianday(updated_at)>=1))
+               AND offer_id IS NOT NULL AND offer_id!=''
                AND NOT EXISTS (SELECT 1 FROM allegro_queue z WHERE z.offer_id=allegro_queue.offer_id AND z.sku!=allegro_queue.sku)
                ORDER BY updated_at ASC LIMIT ?""", (n,)
         ).fetchall()
