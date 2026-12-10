@@ -1,7 +1,6 @@
 """Voltigo order watcher: read paid Allegro events and flag our own offers.
 
-No customer PII is stored, no supplier orders are placed and no dispatch
-status is changed until HomeScreen order API and transport are configured.
+Read-only order discovery with event cursor and periodic checkout-form reconciliation.
 """
 import json
 import os
@@ -25,7 +24,7 @@ section{padding:18px;margin:12px 0;background:#19283b;border:1px solid #33506b;b
 table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}td,th{border-bottom:1px solid #344d66;padding:9px;font-size:13px;text-align:left}a{color:#9edbff}
 </style></head><body><main><p><a href="/">← Panel Voltigo</a></p><h1>Zamówienia Allegro</h1>
 <section><div class="num" id="count">—</div><p>Opłacone zamówienia dla ofert utworzonych przez Voltigo</p><p id="stat"></p></section>
-<section><p class="muted">Odczyt działa automatycznie. Przekazywanie do HomeScreen i generowanie etykiet nie jest jeszcze połączone; zamówienia trzeba realizować w Allegro.</p>
+<section><p class="muted">Odczyt działa automatycznie. Status realizacji i etykiet sprawdzisz w <a href="/homescreen">module HomeScreen</a>. Nie oznaczamy paczki jako wysłanej bez potwierdzenia przewoźnika.</p>
 <div style="overflow-x:auto"><table><thead><tr><th>Numer zamówienia</th><th>Status</th><th>Oferta/SKU</th><th>Data</th></tr></thead><tbody id="rows"></tbody></table></div></section>
 </main><script>async function refresh(){try{const r=await fetch('/api/orders/status');const d=await r.json();document.getElementById('count').textContent=d.count.toLocaleString('pl-PL');document.getElementById('stat').textContent=d.latest;document.getElementById('rows').textContent='';
 for(let row of d.orders){let tr=document.createElement('tr');for(let v of [row.id,row.status,row.sku,row.updated_at]){let td=document.createElement('td');td.textContent=v||'';tr.appendChild(td)}document.getElementById('rows').appendChild(tr)}}catch(e){document.getElementById('stat').textContent=e.message}}
@@ -41,8 +40,10 @@ def init(conn):
 
 def fetch_one(token, order_id):
     code, body = allegro_get(token, "/order/checkout-forms/" + order_id)
-    if code != 200:
+    if code in (404,410):
         return None
+    if code != 200:
+        raise requests.RequestException("Checkout form HTTP "+str(code))
     item_ids = [str((x.get("offer") or {}).get("id") or "")
                 for x in (body.get("lineItems") or [])]
     with db() as c:
@@ -59,10 +60,52 @@ def fetch_one(token, order_id):
     }
 
 
+
+def store_entry(entry):
+    if not entry:
+        return
+    with db() as c:
+        init(c)
+        c.execute("""INSERT INTO voltigo_orders(id,status,sku,updated_at,checked_at)
+            VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            status=excluded.status,sku=excluded.sku,
+            updated_at=excluded.updated_at,checked_at=excluded.checked_at""",
+            (entry["id"],entry["status"],entry["sku"],entry["updated_at"],datetime.now(timezone.utc).isoformat()))
+        c.commit()
+
+
+def reconcile_paid(token):
+    # Independent sweep catches lost/malformed events and restores historic paid orders.
+    # Limit a pass to 1000 records; only IDs, statuses and SKU are persisted.
+    found = 0
+    for offset in range(0, 1000, 100):
+        code, data = allegro_get(token, "/order/checkout-forms",
+                                 {"status":"READY_FOR_PROCESSING","limit":100,"offset":offset})
+        if code != 200:
+            raise requests.RequestException("Checkout list HTTP "+str(code))
+        rows = data.get("checkoutForms") or []
+        for order in rows:
+            oid = str(order.get("id") or "")
+            if not oid:
+                continue
+            with db() as c:
+                known = c.execute("SELECT id FROM voltigo_orders WHERE id=?", (oid,)).fetchone()
+            if known:
+                continue
+            entry = fetch_one(token, oid)
+            if entry:
+                store_entry(entry)
+                found += 1
+        if len(rows) < 100:
+            break
+    return found
+
+
 def poll(valid_token):
     with MUTEX:
         STATE["running"] = True
     print("VOLTIGO_ORDERS: WATCH_STARTED", flush=True)
+    last_sweep = 0
     try:
         while True:
             try:
@@ -75,6 +118,10 @@ def poll(valid_token):
                 with db() as c:
                     init(c)
                     cursor = meta(c, "last_order_event_id")
+                if time.monotonic() - last_sweep >= 600 or not last_sweep:
+                    recovered = reconcile_paid(token)
+                    last_sweep = time.monotonic()
+                    print("VOLTIGO_ORDER_RECONCILE", recovered, flush=True)
                 params = {"type": "READY_FOR_PROCESSING", "limit": 100}
                 if cursor:
                     params["from"] = cursor
@@ -89,7 +136,7 @@ def poll(valid_token):
                 latest_cursor = cursor
                 for event in events:
                     eid = str(event.get("id") or "")
-                    oid = str((event.get("order") or {}).get("id") or
+                    oid = str(((event.get("order") or {}).get("checkoutForm") or {}).get("id") or
                               (event.get("checkoutForm") or {}).get("id") or "")
                     if eid:
                         latest_cursor = eid
@@ -97,15 +144,7 @@ def poll(valid_token):
                         continue
                     entry = fetch_one(token, oid)
                     if entry:
-                        with db() as c:
-                            init(c)
-                            c.execute("""INSERT INTO voltigo_orders(id,status,sku,updated_at,checked_at)
-                                VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                                status=excluded.status,sku=excluded.sku,
-                                updated_at=excluded.updated_at,checked_at=excluded.checked_at""",
-                                (entry["id"], entry["status"], entry["sku"],
-                                 entry["updated_at"], datetime.now(timezone.utc).isoformat()))
-                            c.commit()
+                        store_entry(entry)
                         completed += 1
                 if latest_cursor and latest_cursor != cursor:
                     with db() as c:
@@ -147,7 +186,7 @@ def register_orders(app, protected, valid_token):
             latest = STATE["latest"]
         return jsonify(count=count, orders=[dict(x) for x in rs],
                        running=running, latest=latest,
-                       supplier_order_api_connected=False)
+                       supplier_order_api_connected=bool(os.getenv("HOMESCREEN_API_KEY")))
 
     if WATCH:
         threading.Thread(target=poll, args=(valid_token,),
