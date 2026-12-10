@@ -102,30 +102,37 @@ def sync_once(valid_token):
             if code != 200:
                 failures += 1
                 continue
-            if (offer.get("publication") or {}).get("status") != "ACTIVE":
+            publication = (offer.get("publication") or {}).get("status")
+            if publication == "ENDED":
+                with db() as c:
+                    c.execute("UPDATE allegro_queue SET status='ended',reason='Allegro potwierdziło zakończenie' "
+                              "WHERE sku=? AND offer_id=? AND status IN ('active','activating')",
+                              (row["sku"], offer_id))
+                    c.commit()
+                continue
+            if publication != "ACTIVE":
                 continue
 
-            # First eliminate the risk of a sale at the old price. This is
-            # reversible, and never deletes or duplicates the Allegro listing.
+            # Do not set valid offers to zero as an intermediate step:
+            # Allegro can end an offer when its available stock becomes zero.
             old_stock = int((offer.get("stock") or {}).get("available") or 0)
-            if old_stock > 0:
-                if not patch_offer(token, offer_id, {"stock": {"available": 0}}):
-                    failures += 1
-                    continue
-                paused += 1
-                time.sleep(1)
-                code, offer = allegro_get(token, "/sale/product-offers/" + str(offer_id))
-                if code != 200 or int((offer.get("stock") or {}).get("available") or 0) != 0:
-                    failures += 1
-                    continue
-
             cost = decimal_value(row["cost_net"])
             quantity = stock_value(row["quantity"])
             if not (configured and fresh and cost and quantity > 0):
+                if old_stock > 0:
+                    if patch_offer(token, offer_id, {"stock": {"available": 0}}):
+                        paused += 1
+                    else:
+                        failures += 1
                 continue
             old_price = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
             ok, detail = validated_offer(token, offer_id, offer, cost)
             if not ok:
+                if old_stock > 0:
+                    if patch_offer(token, offer_id, {"stock": {"available": 0}}):
+                        paused += 1
+                    else:
+                        failures += 1
                 print("VOLTIGO_INVENTORY: HOLD",
                       json.dumps({"sku": row["sku"], "reason": detail}, ensure_ascii=False),
                       flush=True)
@@ -142,6 +149,9 @@ def sync_once(valid_token):
                 continue
             if old_price is not None and new_price != old_price:
                 repriced += 1
+            verified_stock = int((verified_offer.get("stock") or {}).get("available") or 0)
+            if verified_stock == min(10, quantity):
+                continue
             if patch_offer(token, offer_id, {"stock": {"available": min(10, quantity)}}):
                 restored += 1
                 print("VOLTIGO_INVENTORY: AUDITED",
