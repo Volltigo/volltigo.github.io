@@ -8,6 +8,9 @@ processing agreement and express supplier-label delivery configuration.
 Never blindly retry order creation after ambiguous network failures.
 """
 import json
+import base64
+import math
+import uuid
 import os
 import re
 import threading
@@ -54,7 +57,7 @@ a{color:#9edbff}.ok{color:#77f2ae}.warn{color:#fbd190}.two{display:grid;grid-tem
 <div><label>Miasto</label><input id="city"></div></div>
 <label>Telefon (opcjonalnie)</label><input id="phone" type="tel">
 <p><label><input id="gdpr" type="checkbox">Potwierdzam podpisaną umowę powierzenia danych z HomeScreen (RODO).</label></p>
-<p><label><input id="supplier_carrier" type="checkbox">HomeScreen ma wysyłać na swojej etykiecie, zgodnie z uzgodnionymi stawkami i metodami przewozu.</label></p>
+<p><label><input id="own_labels" type="checkbox">Potwierdzam, że HomeScreen uzgodnił nadawanie na naszych etykietach i dane nadawcy w Wysyłam z Allegro są poprawne dla magazynu.</label></p><label>Zweryfikowane wymiary zapakowanych produktów (SKU: długość cm, szerokość cm, wysokość cm, waga kg). Jedna pozycja w paczce. Bez danych system nie kupi etykiety.</label><textarea id="parcel_profiles" rows="6" style="width:100%" placeholder='{"SKU123":[20,15,8,0.5]}'></textarea><p><button type="button" onclick="probe()">Sprawdź API przesyłek Allegro (bez kosztów)</button></p><p id="probe_result"></p>
 <p><label><input id="auto_send" type="checkbox">Włącz automatyczne składanie opłaconych zamówień po walidacji ceny, dostawy i stanów.</label></p>
 <button onclick="save()">Zapisz i połącz HomeScreen</button><p id="message" class="warn"></p>
 </section>
@@ -63,15 +66,16 @@ a{color:#9edbff}.ok{color:#77f2ae}.warn{color:#fbd190}.two{display:grid;grid-tem
 <script>
 const el=(x)=>document.getElementById(x);
 async function req(path,method='GET',body){const r=await fetch(path,{method,headers:{"X-Requested-With":"Voltigo","Content-Type":"application/json","Accept":"application/json"},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok)throw Error(d.error||"HTTP "+r.status);return d}
-async function status(){try{const d=await req('/api/homescreen/status');el('status').textContent=d.configured?'Klucz API zapisany':'Klucz API jeszcze niepołączony';
+async function status(){try{const d=await req('/api/homescreen/status');el('status').textContent=d.ready?'Gotowy do obsługi zweryfikowanych paczek':d.configured?'Klucz API zapisany — automatyka oczekuje na ustawienia etykiet i paczek':'Klucz API jeszcze niepołączony';
 el('stats').textContent=JSON.stringify(d.stats,null,2);el('orders').textContent=JSON.stringify(d.orders,null,2);
-if(!window.filled){for(const [k,v] of Object.entries(d.settings||{})){const item=el(k);if(item){if(item.type==='checkbox')item.checked=!!v;else item.value=v||''}}window.filled=true}
+if(!window.filled){for(const [k,v] of Object.entries(d.settings||{})){const item=el(k);if(item){if(item.type==='checkbox')item.checked=!!v;else item.value=k==='parcel_profiles'?JSON.stringify(v||{},null,2):v||''}}window.filled=true}
 }catch(e){el('status').textContent=e.message}}
 async function save(){try{const vals={};for(const k of ['key','company','firstname','lastname','vat_number','address1','postcode','city','phone'])vals[k]=el(k).value.trim();
-for(const k of ['gdpr','supplier_carrier','auto_send'])vals[k]=el(k).checked;
+for(const k of ['gdpr','own_labels','auto_send'])vals[k]=el(k).checked;vals.parcel_profiles=JSON.parse(el('parcel_profiles').value||'{}');
 const out=await req('/api/homescreen/settings','POST',vals);
 el('key').value='';el('message').textContent=out.message;await status();
 }catch(e){el('message').textContent=e.message}}
+async function probe(){try{const d=await req('/api/homescreen/shipment-check');el('probe_result').textContent=JSON.stringify(d)}catch(e){el('probe_result').textContent=e.message}}
 status();setInterval(status,20000)
 </script></body></html>'''
 
@@ -100,14 +104,15 @@ def save_cfg(data):
 
 
 def api_key(cfg):
-    return cfg.get("key") or os.getenv("HOMESCREEN_API_KEY", "")
+    return os.getenv("HOMESCREEN_API_KEY", "") or cfg.get("key")
 
 
 def ready(cfg):
     address = cfg.get("invoice") or {}
     fields = ("firstname", "lastname", "address1", "postcode", "city", "vat_number")
     return (bool(api_key(cfg)) and bool(cfg.get("gdpr"))
-            and bool(cfg.get("supplier_carrier")) and bool(cfg.get("auto_send"))
+            and bool(cfg.get("own_labels")) and bool(cfg.get("auto_send"))
+            and bool(cfg.get("parcel_profiles"))
             and all(address.get(k) for k in fields))
 
 
@@ -117,6 +122,8 @@ def init(conn):
         supplier_reference TEXT, supplier_order_id TEXT, reason TEXT,
         checked_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
     )""")
+    conn.execute('''CREATE TABLE IF NOT EXISTS hs_label_jobs (allegro_id TEXT PRIMARY KEY, command_id TEXT NOT NULL, shipment_id TEXT, waybill TEXT, state TEXT NOT NULL)''')
+    conn.execute("CREATE TABLE IF NOT EXISTS hs_supplier_claims (allegro_id TEXT PRIMARY KEY, claimed_at TEXT NOT NULL)")
     conn.commit()
 
 
@@ -179,9 +186,15 @@ def prepare_order(token, order_id, cfg):
     if (order.get("fulfillment") or {}).get("status") in ("CANCELLED", "RETURNED", "SENT"):
         return None, "Zamówienie anulowane lub już wysłane"
     delivery = order.get("delivery") or {}
-    if delivery.get("pickupPoint"):
-        return None, "Punkt odbioru wymaga etykiety przewoźnika Allegro"
+    if (order.get("payment") or {}).get("type") == "CASH_ON_DELIVERY":
+        return None, "Pobranie wymaga obsługi ręcznej"
     address = to_address(delivery.get("address"))
+    if not address and delivery.get("pickupPoint"):
+        point = delivery.get("pickupPoint") or {}
+        buyer = order.get("buyer") or {}
+        raw = dict(point.get("address") or {})
+        raw.update({"firstName": buyer.get("firstName"), "lastName": buyer.get("lastName"), "phoneNumber": buyer.get("phoneNumber")})
+        address = to_address(raw)
     if not address:
         return None, "Brak kompletnego adresu dostawy"
     items = order.get("lineItems") or []
@@ -215,7 +228,7 @@ def prepare_order(token, order_id, cfg):
     payload = {"validate_only": True, "products": products,
                "shipping_address": address, "invoice_address": invoice_address}
     gross = decimal_value(((order.get("summary") or {}).get("totalToPay") or {}).get("amount"))
-    return {"body": payload, "revenue_gross": gross}, ""
+    return {"body": payload, "revenue_gross": gross, "pickup_point": (delivery.get("pickupPoint") or {}).get("id")}, ""
 
 
 def validate_profit(order_data, response):
@@ -233,6 +246,117 @@ def validate_profit(order_data, response):
     if profit < threshold:
         return False, "Niewystarczająca marża po cenie HomeScreen i kosztach Allegro"
     return True, ""
+
+
+
+MEDIA = "application/vnd.allegro.public.v1+json"
+ALLEGRO = "https://api.allegro.pl"
+
+def parcel_profiles(raw):
+    if not isinstance(raw, dict) or len(raw) > 20000:
+        raise ValueError("Niepoprawne profile paczek")
+    out = {}
+    for sku, values in raw.items():
+        if not isinstance(sku, str) or not sku or len(sku) > 120 or not isinstance(values, list) or len(values) != 4:
+            raise ValueError("Profil musi mieć SKU i cztery wartości")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0 for v in values):
+            raise ValueError("Niepoprawne wymiary lub waga")
+        if any(v > 200 for v in values[:3]) or values[3] > 50:
+            raise ValueError("Wymiary paczki poza zakresem")
+        out[sku] = values
+    return out
+
+def shipment_headers(token, accept=MEDIA):
+    return {"Authorization": "Bearer " + token, "Accept": accept, "Content-Type": MEDIA}
+
+def shipment_input(token, order_id, order_data, cfg):
+    products = order_data["body"]["products"]
+    if len(products) != 1 or products[0]["quantity"] != 1:
+        return None, "Wiele sztuk — potrzebny zweryfikowany profil całej paczki"
+    values = (cfg.get("parcel_profiles") or {}).get(products[0]["sku"])
+    if not values:
+        return None, "Brak zweryfikowanego profilu paczki SKU"
+    values = parcel_profiles({products[0]["sku"]: values})[products[0]["sku"]]
+    code, proposal = allegro_get(token, "/shipment-management/delivery-proposals/" + order_id)
+    if code != 200:
+        return None, "Wysyłam z Allegro HTTP " + str(code)
+    data = proposal.get("suggestedInput") or {}
+    if not data.get("sender") or not data.get("receiver") or data.get("cashOnDelivery"):
+        return None, "Brak poprawnych danych nadawcy/odbiorcy lub pobranie"
+    if order_data.get("pickup_point") and str(data["receiver"].get("point") or "") != str(order_data["pickup_point"]):
+        return None, "Niezgodny punkt odbioru"
+    if data["sender"].get("countryCode") != "PL" or data["receiver"].get("countryCode") != "PL":
+        return None, "Dostawa międzynarodowa wymaga weryfikacji"
+    dims = {"type":"PACKAGE"}
+    for k, v in zip(("length","width","height","weight"), values):
+        dims[k] = {"value":v, "unit":"KILOGRAMS" if k == "weight" else "CENTIMETER"}
+    def fits(option):
+        if option.get("packageType") != "PACKAGE" or option.get("paymentType") != "PREPAID":
+            return False
+        limits = option.get("limits") or {}
+        dl = limits.get("dimensions") or {}
+        for k in ("length","width","height","weight"):
+            limit = limits.get("weight") if k == "weight" else dl.get(k)
+            if not isinstance(limit, dict) or limit.get("unit") != dims[k]["unit"]:
+                return False
+            if float(limit.get("value") or 0) < dims[k]["value"]:
+                return False
+        return True
+    if not any(fits(opt) for opt in (proposal.get("deliveryOptions") or [])):
+        return None, "Brak zgodnej opcji dostawy dla zweryfikowanej paczki"
+    data = {k:v for k,v in data.items() if k in {"deliveryMethodId","credentialsId","sender","receiver","insurance","additionalServices","additionalProperties"} and v is not None}
+    data.update({"packages":[dims], "labelFormat":"PDF", "referenceNumber":order_id[:20]})
+    return data, ""
+
+def label_job(token, order_id, order_data, cfg):
+    with db() as c:
+        init(c)
+        job = c.execute("SELECT command_id,shipment_id,state FROM hs_label_jobs WHERE allegro_id=?", (order_id,)).fetchone()
+    if not job:
+        data, reason = shipment_input(token, order_id, order_data, cfg)
+        if reason:
+            return None, "awaiting_profile" if reason.startswith("Brak zweryfikowanego") else "manual", reason
+        command_id = str(uuid.uuid4())
+        # Claim before POST; no second charge after an ambiguous response.
+        with db() as c:
+            cur = c.execute("INSERT OR IGNORE INTO hs_label_jobs(allegro_id,command_id,state) VALUES(?,?,?)",(order_id,command_id,"creating"))
+            c.commit()
+            if cur.rowcount != 1:
+                return None, "label_pending", "Komenda etykiety już istnieje"
+            setjob(c, order_id, "label_pending", "Utworzono identyfikator komendy Allegro")
+        try:
+            res = requests.post(ALLEGRO+"/shipment-management/shipments/create-commands",headers=shipment_headers(token),json={"commandId":command_id,"input":data},timeout=(12,35))
+        except requests.RequestException:
+            return None, "label_pending", "Niepewne utworzenie etykiety; sprawdzę istniejącą komendę"
+        if res.status_code not in (200,201,202):
+            return None, "manual", "Allegro odrzuciło etykietę HTTP "+str(res.status_code)
+    else:
+        command_id = job["command_id"]
+    # Poll the existing command, never POST it again.
+    code, status = allegro_get(token, "/shipment-management/shipments/create-commands/" + command_id)
+    if code != 200:
+        return None, "manual" if code in (401,403,404) else "label_pending", "Status komendy Allegro HTTP "+str(code)
+    if status.get("status") == "ERROR":
+        return None, "manual", "Allegro zgłosiło błąd tworzenia etykiety"
+    sid = status.get("shipmentId")
+    if status.get("status") != "SUCCESS" or not sid:
+        return None, "label_pending", "Allegro przygotowuje etykietę"
+    code, details = allegro_get(token, "/shipment-management/shipments/" + sid)
+    if code != 200:
+        return None, "label_pending", "Oczekiwanie na dane przesyłki"
+    packs = details.get("packages") or []
+    if len(packs) != 1 or not packs[0].get("waybill"):
+        return None, "label_pending", "Oczekiwanie na numer przesyłki"
+    with db() as c:
+        c.execute("UPDATE hs_label_jobs SET shipment_id=?,waybill=?,state='created' WHERE allegro_id=?",(sid,str(packs[0]["waybill"]),order_id))
+        c.commit()
+    res = requests.post(ALLEGRO+"/shipment-management/label",headers=shipment_headers(token,"application/octet-stream"),json={"shipmentIds":[sid],"pageSize":"A6"},timeout=(12,45))
+    if res.status_code != 200:
+        return None, "label_pending", "Nie pobrano PDF Allegro HTTP "+str(res.status_code)
+    pdf = res.content
+    if not pdf.startswith(b"%PDF-") or len(pdf)>4*1024*1024:
+        return None, "manual", "Etykieta nie jest poprawnym PDF do 4 MB"
+    return {"filename":"label.pdf","content_base64":base64.b64encode(pdf).decode("ascii")}, "", ""
 
 
 def bridge_one(token, order_id, cfg):
@@ -262,9 +386,34 @@ def bridge_one(token, order_id, cfg):
             setjob(c, order_id, "manual", reason)
         return "manual"
 
+    try:
+        label, state, reason = label_job(token, order_id, order_data, cfg)
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        label, state, reason = None, "label_pending", "Błąd odczytu etykiety; bez ponownego tworzenia"
+    if not label:
+        with db() as c:
+            setjob(c, order_id, state, reason)
+        return state
+    order_data["body"]["shipping_label"] = label
+    try:
+        code, checked = supplier_request(key, order_data["body"])
+    except requests.RequestException:
+        with db() as c:
+            setjob(c, order_id, "label_pending", "Nie udało się potwierdzić PDF w HomeScreen")
+        return "label_pending"
+    ok, reason = validate_profit(order_data, checked)
+    if code != 200 or not ok:
+        with db() as c:
+            setjob(c, order_id, "manual", "HomeScreen odrzucił walidację etykiety lub ceny")
+        return "manual"
+
     # No retry after this commit — server crash or timeout may mean supplier
     # already created the order. Reconciliation must precede retry.
     with db() as c:
+        claim = c.execute("INSERT OR IGNORE INTO hs_supplier_claims(allegro_id,claimed_at) VALUES(?,?)",(order_id,now()))
+        c.commit()
+        if claim.rowcount != 1:
+            return "submitting"
         setjob(c, order_id, "submitting", "Wysłano zapytanie do HomeScreen")
     order_data["body"]["validate_only"] = False
     try:
@@ -302,7 +451,7 @@ def loop(valid_token):
             cfg = load_cfg()
             if not ready(cfg):
                 with THREAD:
-                    STATE["latest"] = "Oczekiwanie na klucz API, dane firmy, RODO i wybór dostawy"
+                    STATE["latest"] = "Oczekiwanie na klucz API, dane firmy, RODO, potwierdzenie etykiet i profile paczek"
                 time.sleep(POLL)
                 continue
             token = valid_token()
@@ -316,7 +465,7 @@ def loop(valid_token):
                 entries = c.execute(
                     """SELECT o.id FROM voltigo_orders o
                        LEFT JOIN hs_order_bridge h ON h.allegro_id=o.id
-                       WHERE h.allegro_id IS NULL OR h.status='retry_validation'
+                       WHERE h.allegro_id IS NULL OR h.status IN ('retry_validation','label_pending')
                        ORDER BY o.updated_at ASC LIMIT 20"""
                 ).fetchall()
             count = 0
@@ -375,12 +524,36 @@ def register_homescreen(app, protected, valid_token):
                                     ("firstname", "lastname", "company", "vat_number",
                                      "address1", "postcode", "city", "phone")},
                                  "gdpr": cfg.get("gdpr", False),
-                                 "supplier_carrier": cfg.get("supplier_carrier", False),
+                                 "own_labels": cfg.get("own_labels", False),
+                                 "parcel_profiles": cfg.get("parcel_profiles", {}),
                                  "auto_send": cfg.get("auto_send", False)},
                        stats={"paid_orders_detected": detected,
                               "jobs": {x["status"]: x["n"] for x in stats},
                               "worker": state},
                        orders=[dict(x) for x in rows])
+
+    @app.get("/api/homescreen/shipment-check")
+    @protected
+    def hs_shipment_check():
+        token = valid_token()
+        if not token:
+            return jsonify(ok=False, message="Brak autoryzacji Allegro")
+        scope = None
+        try:
+            part = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+            scopes = claims.get("scope") or claims.get("scp")
+            if isinstance(scopes, str):
+                scopes = scopes.split()
+            if isinstance(scopes, list):
+                scope = {"read":"allegro:api:shipments:read" in scopes, "write":"allegro:api:shipments:write" in scopes}
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass
+        try:
+            code, data = allegro_get(token, "/shipment-management/delivery-services")
+        except requests.RequestException:
+            return jsonify(ok=False, message="Błąd połączenia z Allegro", scopes=scope)
+        return jsonify(ok=code==200, http=code, scopes=scope, services=len(data.get("deliveryServices") or []) if isinstance(data,dict) else 0)
 
     @app.post("/api/homescreen/settings")
     @protected
@@ -400,14 +573,18 @@ def register_homescreen(app, protected, valid_token):
             value = str(body.get(k, "")).strip()
             invoice[k] = value[:120]
         cfg["invoice"] = invoice
-        for field in ("gdpr", "supplier_carrier", "auto_send"):
+        try:
+            cfg["parcel_profiles"] = parcel_profiles(body.get("parcel_profiles", cfg.get("parcel_profiles", {})))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        for field in ("gdpr", "own_labels", "auto_send"):
             cfg[field] = body.get(field) is True
         save_cfg(cfg)
         # Re-evaluate only previously blocked configuration, never
         # uncertain or already submitted supplier orders.
         with db() as conn:
             conn.execute(
-                "DELETE FROM hs_order_bridge WHERE status='not_configured'"
+                "DELETE FROM hs_order_bridge WHERE status IN ('not_configured','awaiting_profile')"
             )
             conn.commit()
         return jsonify(ok=True, configured=bool(api_key(cfg)), ready=ready(cfg),
