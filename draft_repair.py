@@ -250,7 +250,7 @@ def run_repair(valid_token, lookup, decode):
                         "FROM allegro_queue q JOIN products p ON p.sku=q.sku "
                         "WHERE q.status='draft' AND length(q.offer_id)>0 "
                         "AND q.reason LIKE 'Producent odpowiedzialny jest obowi%' "
-                        "AND lower(p.name) LIKE '3mk %' "
+                        "AND instr(lower(p.name), '3mk') > 0 "
                         "AND CAST(REPLACE(p.quantity,',','.') AS REAL)>=1 "
                         "AND NOT EXISTS (SELECT 1 FROM " + TABLE + " j WHERE j.offer_id=q.offer_id) "
                         "GROUP BY q.offer_id HAVING COUNT(*)=1 ORDER BY p.ordinal LIMIT 24").fetchall()
@@ -260,7 +260,7 @@ def run_repair(valid_token, lookup, decode):
                         row = dict(raw)
                         oid, sku = row["offer_id"], row["sku"]
                         details = decode(row)
-                        if (str(details.get("manufacturer_name") or "").casefold() != "3mk"
+                        if (str(details.get("manufacturer_name") or "").strip().casefold() != "3mk"
                             or not valid_gtin(row["ean"])):
                             record(c, oid, "unverified_source")
                             c.commit()
