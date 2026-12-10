@@ -587,9 +587,26 @@ def verify_activations(valid_token):
             time.sleep(60)
 
 
+_PUBLISH_THREADS = {}
+_PUBLISH_START_LOCK = threading.Lock()
+
+
+def ensure_publish_workers(valid_token):
+    if not ENABLED:
+        return []
+    started = []
+    with _PUBLISH_START_LOCK:
+        for name, target in (("voltigo-safe-publisher",run_publisher),
+                             ("voltigo-publication-verifier",verify_activations)):
+            old = _PUBLISH_THREADS.get(name)
+            if old is not None and old.is_alive():
+                continue
+            thread = threading.Thread(target=target,args=(valid_token,),daemon=True,name=name)
+            _PUBLISH_THREADS[name] = thread
+            thread.start()
+            started.append(name)
+    return started
+
+
 def start(valid_token):
-    if ENABLED:
-        threading.Thread(target=run_publisher, args=(valid_token,),
-                         daemon=True, name="voltigo-safe-publisher").start()
-        threading.Thread(target=verify_activations, args=(valid_token,),
-                         daemon=True, name="voltigo-publication-verifier").start()
+    ensure_publish_workers(valid_token)
