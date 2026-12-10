@@ -124,6 +124,7 @@ def init(conn):
     )""")
     conn.execute('''CREATE TABLE IF NOT EXISTS hs_label_jobs (allegro_id TEXT PRIMARY KEY, command_id TEXT NOT NULL, shipment_id TEXT, waybill TEXT, state TEXT NOT NULL)''')
     conn.execute("CREATE TABLE IF NOT EXISTS hs_supplier_claims (allegro_id TEXT PRIMARY KEY, claimed_at TEXT NOT NULL)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS hs_tracking (allegro_id TEXT PRIMARY KEY, carrier TEXT, tracking_status TEXT, event_at TEXT, checked_at TEXT, registered INTEGER DEFAULT 0, note TEXT)""")
     conn.commit()
 
 
@@ -491,6 +492,89 @@ def loop(valid_token):
             time.sleep(POLL)
 
 
+
+TRACKING_POLL = 900
+TRACKING_FINAL = {"DELIVERED", "RETURNED"}
+TRACKING_ACCEPTED = {"IN_TRANSIT","RELEASED_FOR_DELIVERY","AVAILABLE_FOR_PICKUP","NOTICE_LEFT","DELIVERED","RETURNED"}
+
+def save_tracking(oid, carrier, status, event_at, registered, note):
+    with db() as c:
+        c.execute("""INSERT INTO hs_tracking(allegro_id,carrier,tracking_status,event_at,checked_at,registered,note)
+           VALUES(?,?,?,?,?,?,?) ON CONFLICT(allegro_id) DO UPDATE SET
+           carrier=excluded.carrier,tracking_status=excluded.tracking_status,event_at=excluded.event_at,
+           checked_at=excluded.checked_at,registered=excluded.registered,note=excluded.note""",
+           (oid,carrier,status,event_at,now(),int(registered),note[:150]))
+        c.commit()
+
+def reconcile_shipment(token, row):
+    oid, sid, waybill = row["allegro_id"], row["shipment_id"], row["waybill"]
+    if not sid or not waybill:
+        return
+    code, detail = allegro_get(token, "/shipment-management/shipments/" + sid)
+    if code != 200:
+        return
+    carrier = detail.get("carrier")
+    packs = detail.get("packages") or []
+    if not isinstance(carrier,str) or not re.fullmatch(r"[A-Z0-9_-]{1,60}",carrier) or carrier=="OTHER" or not any(str(p.get("waybill") or "")==waybill for p in packs):
+        return
+    code, info = allegro_get(token, "/order/carriers/"+carrier+"/tracking", {"waybill":waybill})
+    if code != 200:
+        return
+    items = [x for x in (info.get("waybills") or []) if str(x.get("waybill"))==waybill]
+    statuses = ((items[0].get("trackingDetails") or {}).get("statuses") or []) if len(items)==1 else []
+    latest = max(statuses,key=lambda x:str(x.get("occurredAt") or ""),default={})
+    state = str(latest.get("code") or "UNKNOWN")
+    event_at = str(latest.get("occurredAt") or "")
+    confirmed = bool(row["registered"])
+    note = "Oczekiwanie na zdarzenie przewoźnika"
+    # Check before any POST: Allegro may already have registered this label.
+    code, existing = allegro_get(token, "/order/checkout-forms/"+oid+"/shipments")
+    if code==200:
+        shipments=existing.get("shipments") or []
+        confirmed=any(str(s.get("waybill"))==waybill and s.get("carrierId")==carrier for s in shipments)
+        if confirmed:
+            note="Numer przesyłki potwierdzony w Allegro"
+        elif shipments:
+            note="Istnieje inny numer przesyłki; wymagana weryfikacja"
+        elif state in TRACKING_ACCEPTED:
+            oc, order = allegro_get(token, "/order/checkout-forms/"+oid)
+            if oc==200 and order.get("status")=="READY_FOR_PROCESSING" and (order.get("fulfillment") or {}).get("status") not in {"CANCELLED","RETURNED"}:
+                # A carrier has recorded the parcel, and supplier order was accepted.
+                # If response is lost, the next pass reads the shipment list before retry.
+                result=requests.post(ALLEGRO+"/order/checkout-forms/"+oid+"/shipments",
+                    headers=shipment_headers(token),json={"carrierId":carrier,"waybill":waybill},timeout=(12,35))
+                vc, verified=allegro_get(token,"/order/checkout-forms/"+oid+"/shipments")
+                confirmed=vc==200 and any(str(s.get("waybill"))==waybill and s.get("carrierId")==carrier for s in (verified.get("shipments") or []))
+                note="Numer przesyłki potwierdzony" if confirmed else "Numer niepotwierdzony HTTP "+str(result.status_code)
+    else:
+        note="Nie udało się odczytać listy przesyłek Allegro"
+    save_tracking(oid,carrier,state,event_at,confirmed,note)
+
+def track_loop(valid_token):
+    print("VOLTIGO_TRACKING START",flush=True)
+    time.sleep(15)
+    while True:
+        try:
+            token=valid_token()
+            if token:
+                with db() as c:
+                    rows=c.execute("""SELECT h.allegro_id,l.shipment_id,l.waybill,COALESCE(t.registered,0) AS registered
+                       FROM hs_order_bridge h JOIN hs_label_jobs l ON l.allegro_id=h.allegro_id
+                       LEFT JOIN hs_tracking t ON t.allegro_id=h.allegro_id
+                       WHERE h.status='submitted' AND l.shipment_id IS NOT NULL AND l.waybill IS NOT NULL
+                       AND (t.tracking_status IS NULL OR t.tracking_status NOT IN ('DELIVERED','RETURNED') OR t.registered=0)
+                       ORDER BY COALESCE(t.checked_at,'') LIMIT 100""").fetchall()
+                for row in rows:
+                    try:
+                        reconcile_shipment(token,row)
+                    except (requests.RequestException,ValueError,TypeError,KeyError) as exc:
+                        print("VOLTIGO_TRACKING RETRY",type(exc).__name__,flush=True)
+                    time.sleep(.5)
+        except Exception as exc:
+            print("VOLTIGO_TRACKING ERROR",type(exc).__name__,flush=True)
+        time.sleep(TRACKING_POLL)
+
+
 def register_homescreen(app, protected, valid_token):
     with db() as conn:
         init(conn)
@@ -508,8 +592,10 @@ def register_homescreen(app, protected, valid_token):
         with db() as conn:
             init(conn)
             rows = conn.execute(
-                """SELECT allegro_id,status,supplier_reference,reason,checked_at
-                   FROM hs_order_bridge ORDER BY checked_at DESC LIMIT 20"""
+                """SELECT h.allegro_id,h.status,h.supplier_reference,h.reason,h.checked_at,l.waybill,
+                          t.carrier,t.tracking_status,t.event_at,t.registered,t.note AS tracking_note
+                   FROM hs_order_bridge h LEFT JOIN hs_label_jobs l ON l.allegro_id=h.allegro_id
+                   LEFT JOIN hs_tracking t ON t.allegro_id=h.allegro_id ORDER BY h.checked_at DESC LIMIT 20"""
             ).fetchall()
             stats = conn.execute(
                 "SELECT status,COUNT(*) AS n FROM hs_order_bridge GROUP BY status"
@@ -594,3 +680,4 @@ def register_homescreen(app, protected, valid_token):
 
     threading.Thread(target=loop, args=(valid_token,),
                      daemon=True, name="homescreen-supplier-orders").start()
+    threading.Thread(target=track_loop,args=(valid_token,),daemon=True,name="voltigo-shipment-tracking").start()
