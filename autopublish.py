@@ -15,9 +15,9 @@ from datetime import datetime
 from decimal import Decimal
 import requests
 
-from catalog import db, meta
+from catalog import db, meta, refresh_ready
 from saleplan import API, ACCEPT, allegro_get, decimal_value, simulated_price, stock_value
-from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID, supplier_details, non_blocking_product_search
+from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID, supplier_details, non_blocking_product_search, supplier_description
 from draft_repair import producer_id
 from pricing import profit_margin
 
@@ -27,6 +27,7 @@ MAX_PUBLISH = max(1, min(60000, int(os.getenv("VOLTIGO_PUBLISH_MAX", "60000"))))
 BATCH_SIZE = max(1, min(1000, int(os.getenv("VOLTIGO_PUBLICATION_BATCH", "1000"))))
 # Keep review chunks small so validated offers are published without waiting for slow or blocked ones.
 REVIEW_BATCH_SIZE = max(1, min(128, int(os.getenv("VOLTIGO_REVIEW_BATCH", "32"))))
+HOURLY_LIMIT = max(0, min(60000, int(os.getenv("VOLTIGO_PUBLICATION_HOURLY_LIMIT", "0"))))
 GUARD = threading.Lock()
 PRODUCER_GUARD = threading.Lock()
 PRODUCER_CACHE = {}
@@ -206,6 +207,22 @@ def review_one(token, row):
             return "hold", "Brak potwierdzonej walidacji po poprawce", offer_id
         if problems:
             return "draft", task_error({"errors": problems}), offer_id
+    desired_description = supplier_description(detail)
+    if not desired_description:
+        return "hold", "Brak poprawnego opisu HomeScreen", offer_id
+    if offer.get("description") != desired_description:
+        status = patch(token, offer_id, {"description": desired_description})
+        if status not in (200, 202):
+            return "hold", "Opis HomeScreen odrzucony: HTTP " + str(status), offer_id
+        time.sleep(2)
+        status, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
+        if (status != 200 or str(offer.get("id")) != str(offer_id)
+                or (offer.get("external") or {}).get("id") != str(sku)[:100]
+                or (offer.get("publication") or {}).get("status") != publication
+                or offer.get("description") != desired_description
+                or not isinstance(offer.get("validation"), dict)
+                or offer["validation"].get("errors")):
+            return "hold", "Opis HomeScreen niepotwierdzony", offer_id
     delivery = (offer.get("delivery") or {}).get("shippingRates") or {}
     after = offer.get("afterSalesServices") or {}
     returned = (after.get("returnPolicy") or {}).get("id")
@@ -297,7 +314,7 @@ def claim_batch(n):
                        AND julianday('now')-julianday(updated_at)>=1))
                AND offer_id IS NOT NULL AND offer_id!=''
                AND NOT EXISTS (SELECT 1 FROM allegro_queue z WHERE z.offer_id=allegro_queue.offer_id AND z.sku!=allegro_queue.sku)
-               ORDER BY updated_at ASC LIMIT ?""", (n,)
+               ORDER BY CASE WHEN status='ready' AND COALESCE(reason,'')='' THEN 0 ELSE 1 END, updated_at ASC LIMIT ?""", (n,)
         ).fetchall()
         c.executemany("UPDATE allegro_queue SET status='checking' WHERE sku=?",
                       [(r["sku"],) for r in records])
@@ -326,6 +343,14 @@ def reserve_batch(limit=None):
     with db() as c:
         init_batches(c)
         c.execute("BEGIN IMMEDIATE")
+        if HOURLY_LIMIT:
+            used = sum(len(json.loads(r[0])) for r in c.execute(
+                "SELECT payload FROM voltigo_publication_batches WHERE julianday('now')-julianday(created_at) < 1.0/24"))
+            remaining = max(0, HOURLY_LIMIT-used)
+            if not remaining:
+                c.commit()
+                return None
+            limit = min(limit, remaining) if limit is not None else remaining
         records = c.execute(
             "SELECT sku,offer_id FROM allegro_queue WHERE status='batch_ready' "
             "AND offer_id IS NOT NULL AND offer_id!='' ORDER BY updated_at LIMIT ?",
@@ -458,6 +483,9 @@ def run_publisher(valid_token):
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="publish") as pool:
             while True:
                 try:
+                    if not refresh_ready():
+                        time.sleep(15)
+                        continue
                     token = valid_token()
                     if not token:
                         time.sleep(60)
