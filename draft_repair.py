@@ -21,7 +21,7 @@ PRODUCER = {
 # Manufacturer https://3mk.pl/wlasciciel-marki and official warranty sheet.
 MISSING = "RESPONSIBLE_PRODUCER_NOT_SPECIFIED"
 PRODUCERS = "/sale/responsible-producers"
-TABLE = "voltigo_3mk_repairs_v1"
+TABLE = "voltigo_3mk_repairs_v2"
 
 
 def log(event, **details):
@@ -118,6 +118,11 @@ def verify_saved(token, conn, row, expected_producer):
     if (not item or (item.get("responsibleProducer") or {}).get("id") != expected_producer
         or any(e.get("code") == MISSING for e in errors(offer))):
         return False
+    if ((item.get("product") or {}).get("id") != row["product_id"]
+        or offer_price(offer) != row["before_price"] or offer_stock(offer) != row["before_stock"]):
+        finish(conn, offer_id, "offer_changed")
+        log("OFFER_CHANGED", offer_id=offer_id)
+        return True
     remaining = errors(offer)
     actual = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
     cost = decimal_value(row["price"])
@@ -131,10 +136,99 @@ def verify_saved(token, conn, row, expected_producer):
                                 if remaining else "Sprawdź cenę, stan lub walidację po naprawie")
     conn.execute("UPDATE allegro_queue SET status=?,reason=?,updated_at=datetime('now') "
                  "WHERE offer_id=? AND sku=? AND status='draft'", (state, reason, offer_id, sku))
-    record(conn, offer_id, "verified")
-    conn.commit()
+    finish(conn, offer_id, "verified")
     log("VERIFIED", sku=sku, offer_id=offer_id, status=state)
     return True
+
+
+def offer_price(offer):
+    p = decimal_value(((offer.get("sellingMode") or {}).get("price") or {}).get("amount"))
+    return None if p is None else format(p, ".2f")
+
+
+def offer_stock(offer):
+    q = (offer.get("stock") or {}).get("available")
+    return q if isinstance(q, int) else None
+
+
+def finish(c, oid, state):
+    c.execute("UPDATE " + TABLE + " SET state=? WHERE offer_id=?", (state, oid))
+    c.commit()
+
+
+def attempt(token, c, oid, path, body):
+    c.execute("UPDATE " + TABLE + " SET attempts=attempts+1,tried_at=? WHERE offer_id=?",
+              (int(time.time()), oid))
+    c.commit()
+    try:
+        res = request(token, "PUT", path, body)
+    except requests.RequestException:
+        log("UNCERTAIN_SEND", offer_id=oid)
+        return
+    if res.status_code in (200, 201, 202, 204, 409):
+        c.execute("UPDATE " + TABLE + " SET accepted=1 WHERE offer_id=?", (oid,))
+        c.commit()
+        log("SUBMITTED", offer_id=oid)
+    elif 400 <= res.status_code < 500 and res.status_code not in (408, 425, 429):
+        finish(c, oid, "api_rejected")
+        log("API_REJECTED", offer_id=oid, http=res.status_code)
+
+
+def submit_new(token, c, row, producer):
+    oid = row["offer_id"]
+    path, body = command_for([oid], producer)
+    c.execute("INSERT INTO " + TABLE + " (offer_id,state,producer_id,command_path,"
+              "product_id,before_price,before_stock) VALUES (?,'submitted',?,?,?,?,?)",
+              (oid,producer,path,row["product_id"],row["before_price"],row["before_stock"]))
+    c.commit()
+    attempt(token, c, oid, path, body)
+
+
+def reconcile(token, c, row):
+    oid, path = row["offer_id"], row["command_path"]
+    code, info = allegro_get(token, path)
+    if code == 200 and info.get("completedAt"):
+        code_tasks, data = allegro_get(token, path + "/tasks")
+        if code_tasks != 200:
+            return
+        task = next((t for t in (data.get("tasks") or []) if str((t.get("offer") or {}).get("id")) == oid), {})
+        status = task.get("status")
+        if status == "SUCCESS":
+            if not verify_saved(token, c, row, row["producer_id"]) and time.time() - row["tried_at"] >= 1200:
+                finish(c, oid, "readback_unconfirmed")
+                log("READBACK_UNCONFIRMED", offer_id=oid)
+        elif status in ("ERROR", "FAILED", "FAILURE"):
+            finish(c, oid, "task_failed")
+            log("TASK_FAILED", offer_id=oid)
+        elif time.time() - row["tried_at"] >= 1200:
+            finish(c, oid, "task_status_unconfirmed")
+            log("TASK_STATUS_UNCONFIRMED", offer_id=oid)
+        return
+    if code == 200 and time.time() - row["tried_at"] >= 3600:
+        finish(c, oid, "task_still_running")
+        log("TASK_STILL_RUNNING", offer_id=oid)
+        return
+    if code != 404 or time.time() - row["tried_at"] < 180:
+        return
+    if row["accepted"]:
+        if time.time() - row["tried_at"] >= 1200:
+            finish(c, oid, "accepted_command_missing")
+            log("ACCEPTED_COMMAND_MISSING", offer_id=oid)
+        return
+    path_check, body = command_for([oid], row["producer_id"])
+    code, offer = allegro_get(token, "/sale/product-offers/" + oid)
+    if code != 200:
+        return
+    if (path_check != path or offer_price(offer) != row["before_price"]
+        or offer_stock(offer) != row["before_stock"]
+        or not verified_candidate(offer, row["product_id"], row["sku"], oid)):
+        finish(c, oid, "offer_changed")
+        return
+    if row["attempts"] >= 3:
+        finish(c, oid, "submission_unconfirmed")
+        log("SUBMISSION_UNCONFIRMED", offer_id=oid)
+        return
+    attempt(token, c, oid, path, body)
 
 
 def run_repair(valid_token, lookup, decode):
@@ -147,7 +241,9 @@ def run_repair(valid_token, lookup, decode):
             if token:
                 with db() as c:
                     c.execute("CREATE TABLE IF NOT EXISTS " + TABLE +
-                              " (offer_id TEXT PRIMARY KEY, state TEXT NOT NULL, producer_id TEXT)")
+                              " (offer_id TEXT PRIMARY KEY, state TEXT NOT NULL, producer_id TEXT, "
+                              "command_path TEXT, attempts INTEGER DEFAULT 0, tried_at INTEGER DEFAULT 0, "
+                              "accepted INTEGER DEFAULT 0, product_id TEXT, before_price TEXT, before_stock INTEGER)")
                     c.commit()
                     rows = c.execute(
                         "SELECT q.offer_id,q.sku,p.ean,p.name,p.price,p.quantity,p.payload "
@@ -183,7 +279,9 @@ def run_repair(valid_token, lookup, decode):
                             continue
                         matched, _ = lookup(token, row["ean"], row["name"],
                                             str(details.get("mpn") or "").strip(), "3mk")
-                        if verified_candidate(offer, matched, sku, oid):
+                        if (verified_candidate(offer, matched, sku, oid)
+                            and offer_price(offer) is not None and offer_stock(offer) is not None):
+                            row.update(product_id=matched, before_price=offer_price(offer), before_stock=offer_stock(offer))
                             batch.append(row)
                         else:
                             record(c, oid, "identity_or_producer_not_verified")
@@ -194,37 +292,17 @@ def run_repair(valid_token, lookup, decode):
                     if batch:
                         producer = producer or producer_id(token)
                         if producer:
-                            ids = [row["offer_id"] for row in batch]
-                            path, body = command_for(ids, producer)
-                            # Re-read by deterministic ID on ambiguous result; no blind re-send.
-                            for oid in ids:
-                                record(c, oid, "submitted", producer)
-                            c.commit()
-                            response = request(token, "PUT", path, body)
-                            if response.status_code in (200, 201, 202, 204, 409):
-                                log("SUBMITTED", count=len(batch))
-                            if response.status_code not in (200, 201, 202, 204, 409):
-                                if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
-                                    for oid in ids:
-                                        record(c, oid, "api_rejected")
-                                    c.commit()
-                                time.sleep(300)
-                                continue
-                            for pause in (3, 10, 25):
-                                if not batch:
-                                    break
-                                time.sleep(pause)
-                                batch = [r for r in batch if not verify_saved(token,c,r,producer)]
-                            if batch:
-                                log("NOT_YET_VERIFIED", count=len(batch))
+                            for row in batch:
+                                submit_new(token, c, row, producer)
+                                time.sleep(1)
                     pending = c.execute(
-                        "SELECT q.offer_id,q.sku,p.price,p.quantity,j.producer_id FROM " + TABLE +
+                        "SELECT q.offer_id,q.sku,p.price,p.quantity,j.producer_id,j.command_path,"
+                        "j.attempts,j.tried_at,j.accepted,j.product_id,j.before_price,j.before_stock FROM " + TABLE +
                         " j JOIN allegro_queue q ON q.offer_id=j.offer_id "
                         "JOIN products p ON p.sku=q.sku WHERE j.state='submitted' "
-                        "GROUP BY q.offer_id LIMIT 16").fetchall()
+                        "GROUP BY q.offer_id ORDER BY j.tried_at LIMIT 24").fetchall()
                     for row in pending:
-                        if row["producer_id"]:
-                            verify_saved(token,c,row,row["producer_id"])
+                        reconcile(token, c, row)
         except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
             log("RETRY_READ", error=type(exc).__name__)
         except Exception as exc:
