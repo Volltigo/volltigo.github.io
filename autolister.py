@@ -14,6 +14,9 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from decimal import Decimal
 import re
+import zlib
+from html import escape
+from html.parser import HTMLParser
 import requests
 from flask import jsonify, render_template_string
 
@@ -83,15 +86,92 @@ def _title_match_score(source_title, catalog_title):
     return max(ordered_score, token_score) if shared >= 2 else ordered_score
 
 
-def non_blocking_product_search(token, gtin, product_name):
+def _mpn_key(raw):
+    return re.sub(r"[^a-z0-9]", "", str(raw or "").casefold())
+
+
+def supplier_details(product):
+    raw = product.get("payload")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(zlib.decompress(raw))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError, zlib.error):
+        return {}
+
+
+class _DescriptionText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "template"):
+            self.hidden += 1
+        elif tag in ("br", "p", "li", "div", "h1", "h2", "h3") and not self.hidden:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "template"):
+            self.hidden = max(0, self.hidden - 1)
+        elif tag in ("p", "li", "div", "h1", "h2", "h3") and not self.hidden:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def supplier_description(data):
+    raw = str(data.get("description_short") or data.get("description") or "")
+    parser = _DescriptionText()
+    parser.feed(raw[:80000])
+    lines = [" ".join(line.split()) for line in "".join(parser.parts).splitlines()]
+    chunks = [line[:1500] for line in lines if line][:12]
+    if not chunks or any(re.search(r"https?://|www\.|[\w.+-]+@[\w.-]+\.[a-z]{2,}", x, flags=re.I) for x in chunks):
+        return None
+    content = "".join("<p>" + escape(x, quote=False) + "</p>" for x in chunks)
+    return {"sections": [{"items": [{"type": "TEXT", "content": content}]}]}
+
+
+def _lookup_product_candidates(token, value, mode):
     code, body = allegro_get(token, "/sale/products",
-                             {"phrase": gtin, "mode": "GTIN", "language": "pl-PL"})
+                             {"phrase": value, "mode": mode, "language": "pl-PL"})
     if code in (408, 425, 429) or code >= 500:
         raise requests.HTTPError("Przejściowy błąd wyszukiwania Allegro HTTP " + str(code))
+    return code, [x for x in (body.get("products") or []) if x.get("id") and x.get("name")]
+
+
+def _cross_check_mpn(token, exact, mpn, product_name, brand):
+    # Never choose an MPN-only hit: both Allegro searches must agree on ID.
+    key = _mpn_key(mpn)
+    brand_key = _mpn_key(brand)
+    if not exact or len(key) < 5 or not any(c.isdigit() for c in key) or len(brand_key) < 3:
+        return None
+    code, mpn_hits = _lookup_product_candidates(token, mpn, "MPN")
+    if code != 200:
+        return None
+    ids = {x["id"] for x in mpn_hits}
+    matches = [x for x in exact if x["id"] in ids]
+    if len(matches) != 1:
+        return None
+    name = str(matches[0]["name"])
+    if brand_key not in _mpn_key(name) or brand_key not in _mpn_key(product_name):
+        return None
+    # Compare AFTER removing an MPN that one title might omit; still reject
+    # different dimensions/generations via the same number guard.
+    without_mpn = lambda t: re.sub(re.escape(str(mpn)), "", t, flags=re.I)
+    if _title_match_score(without_mpn(product_name), without_mpn(name)) < 0.45:
+        return None
+    return matches[0]["id"]
+
+
+def non_blocking_product_search(token, gtin, product_name, mpn="", brand=""):
+    code, exact = _lookup_product_candidates(token, gtin, "GTIN")
     if code != 200:
         return None, "wyszukiwanie produktu HTTP " + str(code)
-    candidates = body.get("products") or []
-    exact = [x for x in candidates if x.get("id") and x.get("name")]
     if not exact:
         return None, "Brak produktu w katalogu Allegro"
     scored = sorted(
@@ -100,12 +180,14 @@ def non_blocking_product_search(token, gtin, product_name):
         key=lambda pair: pair[0], reverse=True
     )
     best_score, named = scored[0]
+    if best_score >= 0.60 and (len(scored) == 1 or best_score - scored[1][0] >= 0.07):
+        return named["id"], ""
+    matched = _cross_check_mpn(token, exact, mpn, product_name, brand)
+    if matched:
+        return matched, ""
     if best_score < 0.60:
         return None, "Nazwa niezgodna z katalogiem Allegro"
-    if len(scored) > 1 and best_score - scored[1][0] < 0.07:
-        return None, "EAN wskazuje kilka podobnych produktów"
-    return named["id"], ""
-
+    return None, "EAN wskazuje kilka podobnych produktów"
 
 def get_existing_offer(token, sku):
     code, body = allegro_get(token, "/sale/offers", {"external.id": sku, "limit": 1})
@@ -143,7 +225,10 @@ def try_draft(token, product):
     if existing:
         return "existing", existing, price, current
 
-    product_id, error = non_blocking_product_search(token, str(product["ean"]).strip(), title)
+    details = supplier_details(product)
+    product_id, error = non_blocking_product_search(
+        token, str(product["ean"]).strip(), title,
+        str(details.get("mpn") or "").strip(), str(details.get("manufacturer_name") or "").strip())
     if not product_id:
         return "blocked", "", price, error
 
@@ -160,6 +245,9 @@ def try_draft(token, product):
             "impliedWarranty": {"id": COMPLAINT_ID}
         }
     }
+    desc = supplier_description(details)
+    if desc:
+        body["description"] = desc
     res = requests.post(API + "/sale/product-offers", json=body,
                         headers={"Authorization": f"Bearer {token}",
                                  "Accept": ACCEPT, "Content-Type": ACCEPT,
@@ -173,8 +261,20 @@ def try_draft(token, product):
     if res.status_code not in (200, 201, 202) or not answer.get("id"):
         return "blocked", "", price, "Oferta odrzucona: " + str(res.status_code) + " " + str((answer.get("errors") or [])[:1])[:100]
     offer_id = str(answer["id"])
-    val = (answer.get("validation") or {}).get("errors") or []
-    return ("draft" if val else "ready"), offer_id, price, (val[0].get("userMessage") if val else "")
+    try:
+        verify_code, saved = allegro_get(token, "/sale/product-offers/" + offer_id)
+    except requests.RequestException:
+        return "draft", offer_id, price, "Zapis wysłany; odczyt oferty chwilowo niedostępny"
+    actual_set = saved.get("productSet") or [] if verify_code == 200 else []
+    actual_product = ((actual_set[0].get("product") or {}).get("id")) if len(actual_set) == 1 else None
+    if (verify_code != 200 or str(saved.get("id")) != offer_id
+        or (saved.get("publication") or {}).get("status") != "INACTIVE"
+        or (saved.get("external") or {}).get("id") != sku[:100]
+        or actual_product != product_id
+        or decimal_value(((saved.get("sellingMode") or {}).get("price") or {}).get("amount")) != decimal_value(price)):
+        return "draft", offer_id, price, "Szkic zapisany, ale ponowny odczyt nie potwierdził wszystkich pól"
+    val = (saved.get("validation") or {}).get("errors") or (answer.get("validation") or {}).get("errors") or []
+    return ("draft" if val else "ready"), offer_id, price, ((val[0].get("userMessage") or val[0].get("code") or "Błąd walidacji") if val else "")
 
 
 def current_stats(conn):
@@ -217,7 +317,7 @@ def claim_products(max_batch):
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         records = c.execute(
-            """SELECT p.sku,p.ean,p.name,p.price,p.quantity
+            """SELECT p.sku,p.ean,p.name,p.price,p.quantity,p.payload
                FROM products p
                LEFT JOIN allegro_queue q ON q.sku=p.sku
                WHERE p.sku IS NOT NULL AND p.sku!=''
@@ -482,12 +582,17 @@ def register_autolister(app, protected, valid_token):
         init_queue(c)
         # Re-evaluate once after upgrading matching; keep records and existing offer IDs intact.
         # Only offers with no Allegro ID and a prior title-mismatch block are requeued.
-        if meta(c, "allegro_name_rematch_version", "") != "token_model_guard_v1":
+        if meta(c, "allegro_name_rematch_version", "") != "token_mpn_guard_v2":
             requeued = c.execute(
                 """UPDATE allegro_queue SET status='retry',attempted_count=0,
                    updated_at=datetime('now','-5 minutes')
-                   WHERE status='blocked' AND reason='Nazwa niezgodna z katalogiem Allegro'
-                     AND (offer_id='' OR offer_id IS NULL)"""
+                   WHERE sku IN (
+                     SELECT q.sku FROM allegro_queue q JOIN products p ON p.sku=q.sku
+                     WHERE q.status='blocked' AND q.reason IN ('Nazwa niezgodna z katalogiem Allegro',
+                         'EAN wskazuje kilka podobnych produktów') AND (q.offer_id='' OR q.offer_id IS NULL)
+                     AND CAST(REPLACE(COALESCE(p.quantity,''), ',', '.') AS REAL) >= 1
+                     ORDER BY CASE WHEN q.reason='EAN wskazuje kilka podobnych produktów' THEN 0 ELSE 1 END,
+                       p.ordinal LIMIT 250)"""
             ).rowcount
             setmeta(c, "allegro_name_rematch_version", "token_model_guard_v1")
             print("VOLTIGO_BLOCKERS: REQUEUED_NAME_MISMATCH", requeued, flush=True)
