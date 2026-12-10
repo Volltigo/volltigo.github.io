@@ -471,6 +471,13 @@ def next_publication_work(capacity):
     return None, claim_batch(min(REVIEW_BATCH_SIZE, BATCH_SIZE, capacity))
 
 
+def review_capacity(c):
+    active = c.execute("SELECT COUNT(*) FROM allegro_queue WHERE status IN ('active','activating','bulk_pending','batch_ready','checking')").fetchone()[0]
+    queued = c.execute("SELECT COUNT(*) FROM allegro_queue WHERE status IN ('batch_ready','checking')").fetchone()[0]
+    # Bound verified backlog; avoid reviewing offers hours before they can be activated.
+    return max(0, min(MAX_PUBLISH-active, REVIEW_BATCH_SIZE*2-queued))
+
+
 def run_publisher(valid_token):
     with GUARD:
         COUNTERS["active"] = True
@@ -481,6 +488,9 @@ def run_publisher(valid_token):
             c.execute("UPDATE allegro_queue SET status='ready' WHERE status IN ('checking','batch_ready')")
             c.commit()
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="publish") as pool:
+            in_flight = set()
+            next_poll = 0.0
+            next_claim = 0.0
             while True:
                 try:
                     if not refresh_ready():
@@ -490,35 +500,39 @@ def run_publisher(valid_token):
                     if not token:
                         time.sleep(60)
                         continue
-                    pending = pending_batch()
-                    if pending:
-                        process_batch(token, pending)
-                        time.sleep(15)
-                        continue
-                    with db() as c:
-                        active = c.execute("SELECT COUNT(*) FROM allegro_queue "
-                                           "WHERE status IN ('active','activating','bulk_pending')").fetchone()[0]
-                    if active >= MAX_PUBLISH:
-                        time.sleep(60)
-                        continue
-                    command, candidates = next_publication_work(MAX_PUBLISH-active)
-                    if command:
-                        # Send the persisted command on the next iteration, before reviewing more.
-                        continue
-                    if not candidates:
-                        time.sleep(12)
-                        continue
-                    futures = [pool.submit(review_worker, token, item) for item in candidates]
-                    for future in as_completed(futures):
-                        try:
-                            future.result()
-                        except Exception as exc:
-                            print("VOLTIGO_BULK: WORKER_ERROR", str(exc)[:120], flush=True)
-                    # Next iteration drains the verified subset, even when other items failed.
-                    time.sleep(0.2)
+                    for future in list(in_flight):
+                        if future.done():
+                            in_flight.remove(future)
+                            try:
+                                future.result()
+                            except Exception as exc:
+                                print("VOLTIGO_BULK: WORKER_ERROR", str(exc)[:120], flush=True)
+                    now = time.monotonic()
+                    if now >= next_poll:
+                        pending = pending_batch()
+                        if not pending:
+                            with db() as c:
+                                active = c.execute("SELECT COUNT(*) FROM allegro_queue WHERE status IN ('active','activating','bulk_pending')").fetchone()[0]
+                            if active < MAX_PUBLISH and reserve_batch(MAX_PUBLISH-active):
+                                pending = pending_batch()
+                        if pending:
+                            process_batch(token, pending)
+                            next_poll = time.monotonic()+10
+                        else:
+                            next_poll = time.monotonic()+2
+                    # Continue verifying other offers while Allegro processes the submitted batch.
+                    slots = max(0, WORKERS-len(in_flight))
+                    if slots and time.monotonic() >= next_claim:
+                        with db() as c:
+                            capacity = review_capacity(c)
+                        candidates = claim_batch(min(slots,capacity)) if capacity else []
+                        for item in candidates:
+                            in_flight.add(pool.submit(review_worker,token,item))
+                        next_claim = time.monotonic() + (0.2 if candidates else 3)
+                    time.sleep(0.25 if in_flight else 1)
                 except (requests.RequestException, ValueError, sqlite3.Error) as exc:
                     print("VOLTIGO_BULK: RETRY", str(exc)[:120], flush=True)
-                    time.sleep(60)
+                    time.sleep(10)
     finally:
         with GUARD:
             COUNTERS["active"] = False
