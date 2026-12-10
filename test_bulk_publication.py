@@ -1,0 +1,60 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
+import autopublish as bulk
+
+class BulkTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.path=Path(self.temp.name)/"test.sqlite"
+        self.stub=patch.object(bulk,"db",self.connect)
+        self.stub.start()
+        self.addCleanup(self.stub.stop)
+        self.addCleanup(self.temp.cleanup)
+        with self.connect() as c:
+            c.execute("CREATE TABLE allegro_queue (sku TEXT PRIMARY KEY, offer_id TEXT, status TEXT, reason TEXT, updated_at TEXT)")
+            c.executemany("INSERT INTO allegro_queue VALUES (?,?, 'batch_ready', '', '')",[(str(i),str(10000+i)) for i in range(1001)])
+    def connect(self):
+        c=sqlite3.connect(self.path)
+        c.row_factory=sqlite3.Row
+        return c
+    def counts(self):
+        with self.connect() as c:
+            return dict(c.execute("SELECT status,count(*) FROM allegro_queue GROUP BY status"))
+    def test_batch_cap_and_report(self):
+        cid=bulk.reserve_batch()
+        batch=bulk.pending_batch()
+        self.assertEqual(cid,batch["id"])
+        rows=json.loads(batch["payload"])
+        self.assertEqual(len(rows),1000)
+        self.assertEqual(self.counts(),{"batch_ready":1,"bulk_pending":1000})
+        resp=Mock(status_code=201)
+        with patch.object(bulk,"allegro_get",return_value=(404,{})), patch.object(bulk.requests,"put",return_value=resp) as put:
+            bulk.process_batch("test",batch)
+            payload=put.call_args.kwargs["json"]
+            self.assertEqual(payload["publication"]["action"],"ACTIVATE")
+            self.assertEqual(len(payload["offerCriteria"][0]["offers"]),1000)
+        self.assertEqual(bulk.pending_batch()["state"],"submitted")
+        results=[{"offer":{"id":r["offer_id"]},"status":"SUCCESS"} for r in rows[:-1]]
+        self.assertFalse(bulk.complete_batch(cid,rows,results))
+        self.assertEqual(self.counts()["bulk_pending"],1000)
+        results.append({"offer":{"id":rows[-1]["offer_id"]},"status":"FAIL","errors":[{"userMessage":"Brak wymaganych danych"}]})
+        with patch.object(bulk,"allegro_get",side_effect=[(200,{"completedAt":"now"}),(200,{"tasks":results})]):
+            bulk.process_batch("test",bulk.pending_batch())
+        self.assertEqual(self.counts(),{"activating":999,"batch_ready":1,"draft":1})
+        self.assertIsNone(bulk.pending_batch())
+        with self.connect() as c:
+            self.assertEqual(c.execute("SELECT reason FROM allegro_queue WHERE status='draft'").fetchone()[0],"Brak wymaganych danych")
+    def test_429_retains_same_command(self):
+        cid=bulk.reserve_batch()
+        with patch.object(bulk,"allegro_get",return_value=(404,{})),patch.object(bulk.requests,"put",return_value=Mock(status_code=429)):
+            bulk.process_batch("test",bulk.pending_batch())
+        self.assertEqual(bulk.pending_batch()["id"],cid)
+        self.assertEqual(bulk.pending_batch()["state"],"pending")
+        self.assertEqual(self.counts()["bulk_pending"],1000)
+
+if __name__=="__main__":
+    unittest.main()
