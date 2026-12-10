@@ -65,6 +65,15 @@ class BulkTest(unittest.TestCase):
         self.assertEqual(len(candidates),32)
         self.assertEqual(self.counts(),{"checking":32,"ready":969})
 
+    def test_rolling_publication_budget(self):
+        with patch.object(bulk,"HOURLY_LIMIT",40):
+            first=bulk.reserve_batch(30)
+            self.assertTrue(first)
+            second=bulk.reserve_batch(30)
+            self.assertTrue(second)
+            self.assertIsNone(bulk.reserve_batch())
+        self.assertEqual(self.counts(),{"batch_ready":961,"bulk_pending":40})
+
     def test_429_retains_same_command(self):
         cid=bulk.reserve_batch()
         with patch.object(bulk,"allegro_get",return_value=(404,{})),patch.object(bulk.requests,"put",return_value=Mock(status_code=429)):
