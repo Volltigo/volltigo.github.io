@@ -62,3 +62,9 @@ def install():
     if requests.sessions.Session.request is not gated_request:
         requests.sessions.Session.request = gated_request
         print("VOLTIGO_RATE: START rps=" + str(RPS) + " concurrency=" + str(CONCURRENCY), flush=True)
+
+
+def health():
+    with _lock:
+        return {"configured_rps": RPS, "effective_rps": round(1.0/_interval,2),
+                "cooldown_seconds": round(max(0,_pause_until-time.monotonic()),1)}
