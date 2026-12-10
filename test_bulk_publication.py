@@ -48,6 +48,23 @@ class BulkTest(unittest.TestCase):
         self.assertIsNone(bulk.pending_batch())
         with self.connect() as c:
             self.assertEqual(c.execute("SELECT reason FROM allegro_queue WHERE status='draft'").fetchone()[0],"Brak wymaganych danych")
+    def test_verified_offers_have_priority_and_respect_capacity(self):
+        with patch.object(bulk,"claim_batch") as claim:
+            command, candidates=bulk.next_publication_work(3)
+            self.assertTrue(command)
+            self.assertEqual(candidates,[])
+            claim.assert_not_called()
+        self.assertEqual(self.counts(),{"batch_ready":998,"bulk_pending":3})
+
+    def test_review_is_bounded_when_no_verified_offers(self):
+        with self.connect() as c:
+            c.execute("UPDATE allegro_queue SET status='ready'")
+        with patch.object(bulk,"REVIEW_BATCH_SIZE",32):
+            command,candidates=bulk.next_publication_work(1000)
+        self.assertIsNone(command)
+        self.assertEqual(len(candidates),32)
+        self.assertEqual(self.counts(),{"checking":32,"ready":969})
+
     def test_429_retains_same_command(self):
         cid=bulk.reserve_batch()
         with patch.object(bulk,"allegro_get",return_value=(404,{})),patch.object(bulk.requests,"put",return_value=Mock(status_code=429)):
