@@ -25,6 +25,8 @@ ENABLED = os.getenv("VOLTIGO_AUTO_PUBLISH", "0") == "1"
 WORKERS = max(1, min(24, int(os.getenv("VOLTIGO_PUBLISH_WORKERS", "16"))))
 MAX_PUBLISH = max(1, min(60000, int(os.getenv("VOLTIGO_PUBLISH_MAX", "60000"))))
 BATCH_SIZE = max(1, min(1000, int(os.getenv("VOLTIGO_PUBLICATION_BATCH", "1000"))))
+# Keep review chunks small so validated offers are published without waiting for slow or blocked ones.
+REVIEW_BATCH_SIZE = max(1, min(128, int(os.getenv("VOLTIGO_REVIEW_BATCH", "32"))))
 GUARD = threading.Lock()
 PRODUCER_GUARD = threading.Lock()
 PRODUCER_CACHE = {}
@@ -319,7 +321,7 @@ def init_batches(c):
     c.commit()
 
 
-def reserve_batch():
+def reserve_batch(limit=None):
     """Persist the exact command and its items before the external side effect."""
     with db() as c:
         init_batches(c)
@@ -327,7 +329,7 @@ def reserve_batch():
         records = c.execute(
             "SELECT sku,offer_id FROM allegro_queue WHERE status='batch_ready' "
             "AND offer_id IS NOT NULL AND offer_id!='' ORDER BY updated_at LIMIT ?",
-            (BATCH_SIZE,)).fetchall()
+            (min(BATCH_SIZE, limit) if limit is not None else BATCH_SIZE,)).fetchall()
         if not records:
             return None
         items = [dict(r) for r in records]
@@ -434,6 +436,16 @@ def process_batch(token, batch):
     complete_batch(command, items, report.get("tasks") or [])
 
 
+def next_publication_work(capacity):
+    """Always drain verified offers first; then review a bounded chunk."""
+    if capacity <= 0:
+        return None, []
+    command = reserve_batch(capacity)
+    if command:
+        return command, []
+    return None, claim_batch(min(REVIEW_BATCH_SIZE, BATCH_SIZE, capacity))
+
+
 def run_publisher(valid_token):
     with GUARD:
         COUNTERS["active"] = True
@@ -461,7 +473,10 @@ def run_publisher(valid_token):
                     if active >= MAX_PUBLISH:
                         time.sleep(60)
                         continue
-                    candidates = claim_batch(min(BATCH_SIZE, MAX_PUBLISH-active))
+                    command, candidates = next_publication_work(MAX_PUBLISH-active)
+                    if command:
+                        # Send the persisted command on the next iteration, before reviewing more.
+                        continue
                     if not candidates:
                         time.sleep(12)
                         continue
@@ -471,8 +486,8 @@ def run_publisher(valid_token):
                             future.result()
                         except Exception as exc:
                             print("VOLTIGO_BULK: WORKER_ERROR", str(exc)[:120], flush=True)
-                    reserve_batch()
-                    time.sleep(2)
+                    # Next iteration drains the verified subset, even when other items failed.
+                    time.sleep(0.2)
                 except (requests.RequestException, ValueError, sqlite3.Error) as exc:
                     print("VOLTIGO_BULK: RETRY", str(exc)[:120], flush=True)
                     time.sleep(60)
