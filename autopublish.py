@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from decimal import Decimal
@@ -20,8 +21,9 @@ from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID
 from pricing import profit_margin
 
 ENABLED = os.getenv("VOLTIGO_AUTO_PUBLISH", "0") == "1"
-WORKERS = max(1, min(5, int(os.getenv("VOLTIGO_PUBLISH_WORKERS", "3"))))
+WORKERS = max(1, min(24, int(os.getenv("VOLTIGO_PUBLISH_WORKERS", "16"))))
 MAX_PUBLISH = max(1, min(60000, int(os.getenv("VOLTIGO_PUBLISH_MAX", "60000"))))
+BATCH_SIZE = max(1, min(1000, int(os.getenv("VOLTIGO_PUBLICATION_BATCH", "1000"))))
 GUARD = threading.Lock()
 COUNTERS = {"active": False, "latest": ""}
 
@@ -101,13 +103,15 @@ def review_one(token, row):
         raise requests.RequestException("GET Allegro HTTP " + str(code))
     if code != 200:
         return "hold", "Oferta Allegro HTTP " + str(code), offer_id
+    if str(offer.get("id")) != str(offer_id) or (offer.get("external") or {}).get("id") != str(sku)[:100]:
+        return "hold", "Niepotwierdzona tożsamość oferty", offer_id
     publication = (offer.get("publication") or {}).get("status")
     if publication == "ACTIVE":
         return "active", "Oferta już aktywna", offer_id
     if publication != "INACTIVE":
         return "hold", "Nieprawidłowy status: " + str(publication), offer_id
     if (offer.get("validation") or {}).get("errors"):
-        return "hold", "Allegro wskazuje błędy walidacji", offer_id
+        return "draft", task_error({"errors": offer["validation"]["errors"]}), offer_id
     delivery = (offer.get("delivery") or {}).get("shippingRates") or {}
     after = offer.get("afterSalesServices") or {}
     returned = (after.get("returnPolicy") or {}).get("id")
@@ -116,8 +120,8 @@ def review_one(token, row):
             or implied != COMPLAINT_ID):
         return "hold", "Niepotwierdzony cennik lub warunki sprzedaży", offer_id
     stock = int((offer.get("stock") or {}).get("available") or 0)
-    if stock < 1:
-        return "hold", "Nie ma stanu w ofercie", offer_id
+    if stock < 1 or stock > qty:
+        return "hold", "Stan oferty wymaga korekty do stanu dostawcy", offer_id
     selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
     if selling_price.get("currency") != "PLN":
         return "hold", "Waluta oferty nie jest PLN", offer_id
@@ -150,10 +154,7 @@ def review_one(token, row):
                 or (offer.get("validation") or {}).get("errors")):
             return "hold", "Cena lub stan oferty niepotwierdzone po zmianie", offer_id
 
-    status = patch(token, offer_id, {"publication": {"status": "ACTIVE"}})
-    if status not in (200, 202):
-        return "hold", "Nie udało się uruchomić: HTTP " + str(status), offer_id
-    return "activating", "Zlecono aktywację; cena " + str(desired) + " PLN, wynik po kosztach " + str(
+    return "batch_ready", "Zweryfikowana; cena " + str(desired) + " PLN; wynik po kosztach " + str(
         real_profit.quantize(Decimal("0.01"))), offer_id
 
 
@@ -165,11 +166,11 @@ def review_worker(token, item):
         # Retry later: do not incorrectly mark an unknown state as accepted.
         state, message, offer_id = "ready", "Chwilowy błąd API: " + str(exc)[:70], item["offer_id"]
         time.sleep(3)
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
         state, message, offer_id = "hold", "Błąd weryfikacji: " + str(exc)[:70], item["offer_id"]
     with db() as c:
         c.execute(
-            "UPDATE allegro_queue SET status=?,reason=?,updated_at=? WHERE sku=?",
+            "UPDATE allegro_queue SET status=?,reason=?,updated_at=? WHERE sku=? AND status='checking'",
             (state, message[:180], datetime.utcnow().isoformat(), sku)
         )
         c.commit()
@@ -188,6 +189,7 @@ def claim_batch(n):
         records = c.execute(
             """SELECT sku,offer_id FROM allegro_queue
                WHERE status='ready' AND offer_id IS NOT NULL AND offer_id!=''
+               AND NOT EXISTS (SELECT 1 FROM allegro_queue z WHERE z.offer_id=allegro_queue.offer_id AND z.sku!=allegro_queue.sku)
                ORDER BY updated_at ASC LIMIT ?""", (n,)
         ).fetchall()
         c.executemany("UPDATE allegro_queue SET status='checking' WHERE sku=?",
@@ -196,46 +198,183 @@ def claim_batch(n):
         return [dict(x) for x in records]
 
 
+def task_error(task):
+    errors = task.get("errors") or []
+    parts = []
+    for error in errors:
+        if isinstance(error, dict):
+            parts.append(str(error.get("userMessage") or error.get("message") or error.get("code") or "Błąd"))
+    return ("; ".join(parts) or str(task.get("message") or "Niepotwierdzony wynik Allegro"))[:180]
+
+
+def init_batches(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS voltigo_publication_batches (
+                 id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL,
+                 created_at TEXT NOT NULL)""")
+    c.commit()
+
+
+def reserve_batch():
+    """Persist the exact command and its items before the external side effect."""
+    with db() as c:
+        init_batches(c)
+        c.execute("BEGIN IMMEDIATE")
+        records = c.execute(
+            "SELECT sku,offer_id FROM allegro_queue WHERE status='batch_ready' "
+            "AND offer_id IS NOT NULL AND offer_id!='' ORDER BY updated_at LIMIT ?",
+            (BATCH_SIZE,)).fetchall()
+        if not records:
+            return None
+        items = [dict(r) for r in records]
+        if len({r["offer_id"] for r in items}) != len(items):
+            c.execute("UPDATE allegro_queue SET status='hold',reason='Powielony identyfikator oferty' "
+                      "WHERE status='batch_ready' AND offer_id IN "
+                      "(SELECT offer_id FROM allegro_queue GROUP BY offer_id HAVING COUNT(*)>1)")
+            c.commit()
+            return None
+        command = str(uuid.uuid4())
+        c.execute("INSERT INTO voltigo_publication_batches VALUES (?,?,?,?)",
+                  (command, json.dumps(items), "pending", datetime.utcnow().isoformat()))
+        c.executemany("UPDATE allegro_queue SET status='bulk_pending',reason=? "
+                      "WHERE sku=? AND offer_id=? AND status='batch_ready'",
+                      [("Polecenie Allegro " + command, r["sku"], r["offer_id"]) for r in items])
+        c.commit()
+        return command
+
+
+def pending_batch():
+    with db() as c:
+        init_batches(c)
+        r = c.execute("SELECT id,payload,state FROM voltigo_publication_batches "
+                      "WHERE state IN ('pending','submitted') ORDER BY created_at LIMIT 1").fetchone()
+        return dict(r) if r else None
+
+
+def update_batch_state(command, state):
+    with db() as c:
+        c.execute("UPDATE voltigo_publication_batches SET state=? WHERE id=?", (state, command))
+        c.commit()
+
+
+def complete_batch(command, items, tasks):
+    """Only explicit task success can advance an offer to activation verification."""
+    by_id = {}
+    for task in tasks:
+        if isinstance(task, dict):
+            oid = str((task.get("offer") or {}).get("id") or "")
+            if oid and oid not in by_id:
+                by_id[oid] = task
+            elif oid:
+                by_id[oid] = {"status": "UNKNOWN", "message": "Powtórzony raport pozycji"}
+    results = []
+    for item in items:
+        task = by_id.get(str(item["offer_id"]), {})
+        status = task.get("status")
+        if status == "SUCCESS":
+            results.append(("activating", "Allegro potwierdziło wykonanie polecenia", item["sku"], item["offer_id"]))
+        elif status in ("FAIL", "FAILED", "ERROR", "FAILURE"):
+            results.append(("draft", task_error(task), item["sku"], item["offer_id"]))
+        else:
+            return False
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.executemany("UPDATE allegro_queue SET status=?,reason=?,updated_at=datetime('now') "
+                      "WHERE sku=? AND offer_id=? AND status='bulk_pending'", results)
+        c.execute("UPDATE voltigo_publication_batches SET state='done' WHERE id=?", (command,))
+        c.commit()
+    print("VOLTIGO_BULK: RESULT " + json.dumps({"command": command, "total": len(results),
+          "success": sum(r[0]=="activating" for r in results),
+          "errors": sum(r[0]=="draft" for r in results)}), flush=True)
+    return True
+
+
+def process_batch(token, batch):
+    command = batch["id"]
+    items = json.loads(batch["payload"])
+    endpoint = "/sale/offer-publication-commands/" + command
+    code, summary = allegro_get(token, endpoint)
+    if code == 404 and batch["state"] == "pending":
+        payload = {"publication": {"action": "ACTIVATE"},
+                   "offerCriteria": [{"type": "CONTAINS_OFFERS",
+                                      "offers": [{"id": str(r["offer_id"])} for r in items]}]}
+        response = requests.put(API + endpoint, json=payload,
+                                headers={"Authorization": "Bearer " + token,
+                                         "Accept": ACCEPT, "Content-Type": ACCEPT}, timeout=30)
+        if response.status_code in (200, 201, 202, 409):
+            update_batch_state(command, "submitted")
+            print("VOLTIGO_BULK: SUBMITTED " + json.dumps({"command": command, "offers": len(items)}), flush=True)
+        elif response.status_code in (400, 422):
+            # Reject the command without treating any offer as successfully published.
+            with db() as c:
+                c.execute("BEGIN IMMEDIATE")
+                c.executemany("UPDATE allegro_queue SET status='hold',reason=?,updated_at=datetime('now') "
+                              "WHERE sku=? AND offer_id=? AND status='bulk_pending'",
+                              [("Odrzucone polecenie publikacji HTTP " + str(response.status_code), r["sku"], r["offer_id"]) for r in items])
+                c.execute("UPDATE voltigo_publication_batches SET state='rejected' WHERE id=?", (command,))
+                c.commit()
+            print("VOLTIGO_BULK: REJECTED HTTP " + str(response.status_code), flush=True)
+        else:
+            print("VOLTIGO_BULK: RETRY HTTP " + str(response.status_code), flush=True)
+        return
+    if code != 200:
+        print("VOLTIGO_BULK: WAIT_REPORT HTTP " + str(code), flush=True)
+        return
+    update_batch_state(command, "submitted")
+    if not summary.get("completedAt"):
+        return
+    code, report = allegro_get(token, endpoint + "/tasks", {"limit": 1000, "offset": 0})
+    if code != 200:
+        print("VOLTIGO_BULK: REPORT_RETRY HTTP " + str(code), flush=True)
+        return
+    complete_batch(command, items, report.get("tasks") or [])
+
+
 def run_publisher(valid_token):
     with GUARD:
         COUNTERS["active"] = True
-    print("VOLTIGO_PUBLISH: START workers=" + str(WORKERS), flush=True)
+    print("VOLTIGO_BULK: START workers=" + str(WORKERS) + " batch=" + str(BATCH_SIZE), flush=True)
     try:
         with db() as c:
-            c.execute("UPDATE allegro_queue SET status='ready' WHERE status='checking'")
+            init_batches(c)
+            c.execute("UPDATE allegro_queue SET status='ready' WHERE status IN ('checking','batch_ready')")
             c.commit()
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="publish") as pool:
             while True:
-                token = valid_token()
-                if not token:
-                    print("VOLTIGO_PUBLISH: NO_TOKEN", flush=True)
-                    time.sleep(60)
-                    continue
-                with db() as c:
-                    active = c.execute(
-                        "SELECT COUNT(*) FROM allegro_queue WHERE status IN ('active','activating')"
-                    ).fetchone()[0]
-                if active >= MAX_PUBLISH:
-                    print("VOLTIGO_PUBLISH: LIMIT", active, flush=True)
-                    break
-                candidates = claim_batch(WORKERS * 5)
-                if candidates:
+                try:
+                    token = valid_token()
+                    if not token:
+                        time.sleep(60)
+                        continue
+                    pending = pending_batch()
+                    if pending:
+                        process_batch(token, pending)
+                        time.sleep(15)
+                        continue
+                    with db() as c:
+                        active = c.execute("SELECT COUNT(*) FROM allegro_queue "
+                                           "WHERE status IN ('active','activating','bulk_pending')").fetchone()[0]
+                    if active >= MAX_PUBLISH:
+                        time.sleep(60)
+                        continue
+                    candidates = claim_batch(min(BATCH_SIZE, MAX_PUBLISH-active))
+                    if not candidates:
+                        time.sleep(12)
+                        continue
                     futures = [pool.submit(review_worker, token, item) for item in candidates]
                     for future in as_completed(futures):
                         try:
                             future.result()
                         except Exception as exc:
-                            print("VOLTIGO_PUBLISH: WORKER_ERROR", str(exc)[:120], flush=True)
-                    time.sleep(1)
-                else:
-                    # Listing drafts are generated by a separate ongoing queue.
-                    time.sleep(12)
-    except Exception as exc:
-        print("VOLTIGO_PUBLISH: ERROR " + str(exc)[:180], flush=True)
+                            print("VOLTIGO_BULK: WORKER_ERROR", str(exc)[:120], flush=True)
+                    reserve_batch()
+                    time.sleep(2)
+                except (requests.RequestException, ValueError, sqlite3.Error) as exc:
+                    print("VOLTIGO_BULK: RETRY", str(exc)[:120], flush=True)
+                    time.sleep(60)
     finally:
         with GUARD:
             COUNTERS["active"] = False
-        print("VOLTIGO_PUBLISH: STOP", flush=True)
+        print("VOLTIGO_BULK: STOP", flush=True)
 
 
 def verify_activations(valid_token):
