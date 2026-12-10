@@ -231,7 +231,7 @@ def reconcile(token, c, row):
     attempt(token, c, oid, path, body)
 
 
-def run_repair(valid_token, lookup, decode):
+def _run_repair_writes(valid_token, lookup, decode):
     time.sleep(20)
     log("START", scope="3mk inactive drafts with missing producer")
     producer = None
@@ -309,3 +309,61 @@ def run_repair(valid_token, lookup, decode):
             log("STOPPED", error=type(exc).__name__)
             return
         time.sleep(180)
+
+
+def probe_repair_readback(token, c):
+    """Read a small sample of previously submitted commands without changing offers or SQLite."""
+    rows = c.execute(
+        "SELECT j.offer_id,j.command_path,j.producer_id,j.product_id,"
+        "j.before_price,j.before_stock,q.sku "
+        "FROM " + TABLE + " j JOIN allegro_queue q ON q.offer_id=j.offer_id "
+        "WHERE j.state='readback_unconfirmed' AND j.accepted=1 "
+        "GROUP BY j.offer_id HAVING COUNT(*)=1 ORDER BY j.tried_at LIMIT 8").fetchall()
+    log("PROBE_START", samples=len(rows), writes_paused=True)
+    for row in rows:
+        try:
+            oid, path, producer = row["offer_id"], row["command_path"], row["producer_id"]
+            ac, command = allegro_get(token, path)
+            tc, td = allegro_get(token, path + "/tasks") if ac == 200 and command.get("completedAt") else (0, {})
+            task = next((t for t in (td.get("tasks") or []) if str((t.get("offer") or {}).get("id")) == oid), {})
+            oc, offer = allegro_get(token, "/sale/product-offers/" + oid)
+            if oc == 200:
+                productset = offer.get("productSet") or []
+                first = productset[0] if len(productset) == 1 else {}
+                actual = (first.get("responsibleProducer") or {}).get("id")
+                validation = [str(x.get("code") or "") for x in errors(offer) if isinstance(x, dict)]
+                details = {"inactive": (offer.get("publication") or {}).get("status") == "INACTIVE",
+                           "same_offer": str(offer.get("id")) == oid and (offer.get("external") or {}).get("id") == row["sku"],
+                           "same_product": (first.get("product") or {}).get("id") == row["product_id"],
+                           "single_item": len(productset) == 1, "producer_present": bool(actual),
+                           "producer_matches": bool(actual and actual == producer),
+                           "missing_producer_error": MISSING in validation,
+                           "other_validation_errors": sum(x != MISSING for x in validation),
+                           "same_price": offer_price(offer) == row["before_price"],
+                           "same_stock": offer_stock(offer) == row["before_stock"]}
+            else:
+                details = {}
+            task_state = task.get("status")
+            log("PROBE_RESULT", offer_id=oid, command_http=ac, command_complete=bool(command.get("completedAt")),
+                tasks_http=tc, task_state=task_state if task_state in ("SUCCESS","ERROR","FAILED","FAIL","FAILURE") else "other",
+                task_field_matches=task.get("field") in ("responsibleProducer","productSet[0].responsibleProducer"),
+                offer_http=oc, **details)
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            log("PROBE_READ_ERROR", error=type(exc).__name__)
+        time.sleep(0.5)
+    log("PROBE_DONE", samples=len(rows))
+
+
+def run_repair(valid_token, lookup, decode):
+    # Pause new writes while diagnosing the confirmed readback mismatch.
+    time.sleep(15)
+    try:
+        token = valid_token()
+        if not token:
+            log("PROBE_NO_TOKEN")
+            return
+        with db() as c:
+            c.execute("PRAGMA query_only=ON")
+            probe_repair_readback(token, c)
+    except Exception as exc:
+        log("PROBE_STOPPED", error=type(exc).__name__)
