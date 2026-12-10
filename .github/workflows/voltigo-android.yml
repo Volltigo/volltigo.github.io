@@ -1,0 +1,42 @@
+name: Build Voltigo Android APK
+on:
+  push:
+    branches: [voltigo-android-apk-v1]
+    paths: ['android-app/**', '.github/workflows/voltigo-android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Android application
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          if [ ! -f "$sdk/platforms/android-35/android.jar" ] || [ ! -x "$sdk/build-tools/35.0.0/aapt2" ]; then
+            sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          fi
+          tools="$sdk/build-tools/35.0.0"
+          jar="$sdk/platforms/android-35/android.jar"
+          mkdir -p build-android/classes build-android/dex build-android/out
+          "$tools/aapt2" compile --dir android-app/res -o build-android/resources.zip
+          "$tools/aapt2" link -I "$jar" --manifest android-app/AndroidManifest.xml -o build-android/unsigned.apk build-android/resources.zip
+          javac --release 8 -classpath "$jar" -d build-android/classes $(find android-app/src -name '*.java')
+          "$tools/d8" --lib "$jar" --min-api 26 --output build-android/dex $(find build-android/classes -name '*.class')
+          (cd build-android/dex && zip -q ../unsigned.apk classes.dex)
+          "$tools/zipalign" -f -p 4 build-android/unsigned.apk build-android/aligned.apk
+          # Preview signing: a fresh key for this build only. A durable private release key is required for subsequent in-place updates.
+          keytool -genkeypair -keystore "$RUNNER_TEMP/voltigo-preview.jks" -storepass android -keypass android -alias voltigo-preview -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Voltigo Preview" -noprompt
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/voltigo-preview.jks" --ks-key-alias voltigo-preview --ks-pass pass:android --key-pass pass:android --out build-android/out/Voltigo-preview.apk build-android/aligned.apk
+          "$tools/apksigner" verify --verbose build-android/out/Voltigo-preview.apk
+          sha256sum build-android/out/Voltigo-preview.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Voltigo-Android-preview
+          path: build-android/out/Voltigo-preview.apk
+          if-no-files-found: error
+          retention-days: 30
