@@ -64,6 +64,7 @@ PANEL = """
 <div id="approve" class="hidden"><p>Otwórz Allegro i zatwierdź dostęp dla VoltigoSystem:</p>
 <a class="action" id="link" target="_blank" rel="noopener noreferrer">Otwórz Allegro</a>
 <p>Kod:</p><p class="code" id="code"></p><p class="muted" id="progress"></p></div></section>
+<section class="box"><h2>4KOM / osobny katalog</h2><p><a class="action" href="/4kom">Katalog 4KOM i porównanie cen</a></p><p class="muted">Niezależna kontrola kosztów i cen konkurencji. Bez automatycznej publikacji.</p></section>
 <section class="box"><h2>HomeScreen / produkty</h2><p><a class="action" href="/homescreen">Połącz automatyczne zamówienia HomeScreen</a></p><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
 <section class="box"><h2>Centrum dowodzenia</h2><p><a class="action" href="/monitor">Liczba aktywnych ofert na Allegro, ceny, kolejka i zamówienia</a></p><p class="muted">Dane na żywo z Allegro, Lokalny nadzór co 5 sekund; potwierdzenia Allegro co minutę.</p></section>
@@ -348,3 +349,8 @@ register_monitoring(app, protected, valid_token)
 
 from watchdog import start as start_watchdog
 start_watchdog()
+
+
+# 4KOM: independent catalog and pricing review.
+from fourkom_catalog import register_fourkom
+register_fourkom(app, protected)
