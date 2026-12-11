@@ -107,13 +107,24 @@ def api_key(cfg):
     return os.getenv("HOMESCREEN_API_KEY", "") or cfg.get("key")
 
 
-def ready(cfg):
+def readiness(cfg):
     address = cfg.get("invoice") or {}
     fields = ("firstname", "lastname", "address1", "postcode", "city", "vat_number")
-    return (bool(api_key(cfg)) and bool(cfg.get("gdpr"))
-            and bool(cfg.get("own_labels")) and bool(cfg.get("auto_send"))
-            and bool(cfg.get("parcel_profiles"))
-            and all(address.get(k) for k in fields))
+    checks = {
+        "api_key": bool(api_key(cfg)),
+        "invoice_complete": all(address.get(k) for k in fields),
+        "gdpr_confirmed": cfg.get("gdpr") is True,
+        "own_labels_confirmed": cfg.get("own_labels") is True,
+        "auto_send_enabled": cfg.get("auto_send") is True,
+        "parcel_profiles_present": bool(cfg.get("parcel_profiles")),
+    }
+    return {"ready": all(checks.values()), "checks":checks,
+            "profile_count":len(cfg.get("parcel_profiles") or {}),
+            "missing":[k for k,v in checks.items() if not v]}
+
+
+def ready(cfg):
+    return readiness(cfg)["ready"]
 
 
 def init(conn):
@@ -447,12 +458,19 @@ def loop(valid_token):
         STATE["running"] = True
     print("VOLTIGO_HS_BRIDGE START", flush=True)
     time.sleep(8)
+    previous = None
     while True:
         try:
             cfg = load_cfg()
-            if not ready(cfg):
+            status = readiness(cfg)
+            signature = json.dumps(status, sort_keys=True)
+            if signature != previous:
+                print("VOLTIGO_FULFILLMENT: READINESS " + signature, flush=True)
+                previous = signature
+            if not status["ready"]:
                 with THREAD:
-                    STATE["latest"] = "Oczekiwanie na klucz API, dane firmy, RODO, potwierdzenie etykiet i profile paczek"
+                    STATE["latest"] = "Brak gotowości: " + ", ".join(status["missing"])
+                    STATE["last_checked"] = now()
                 time.sleep(POLL)
                 continue
             token = valid_token()
@@ -606,6 +624,7 @@ def register_homescreen(app, protected, valid_token):
         with THREAD:
             state = STATE.copy()
         return jsonify(configured=bool(api_key(cfg)), ready=bool(ready(cfg)),
+                       readiness=readiness(cfg),
                        settings={**{k: invoice.get(k, "") for k in
                                     ("firstname", "lastname", "company", "vat_number",
                                      "address1", "postcode", "city", "phone")},
