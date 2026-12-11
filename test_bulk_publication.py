@@ -93,5 +93,34 @@ class BulkTest(unittest.TestCase):
         self.assertEqual(bulk.pending_batch()["state"],"pending")
         self.assertEqual(self.counts()["bulk_pending"],1000)
 
+
+class ThroughputTests(unittest.TestCase):
+    def test_description_uses_text_not_markup(self):
+        a={"sections":[{"items":[{"type":"TEXT","content":"<p>Etui <b>czarne</b></p>"}]}]}
+        b={"sections":[{"items":[{"type":"TEXT","content":"<p>Etui czarne</p>"}]}]}
+        self.assertTrue(bulk.same_description(a,b))
+        b["sections"][0]["items"][0]["content"]="<p>Etui czerwone</p>"
+        self.assertFalse(bulk.same_description(a,b))
+
+    def test_supplier_description_uses_full_when_short_invalid(self):
+        v=bulk.supplier_description({"description_short":"https://example.com","description":"<p>Etui czarne</p>"})
+        self.assertEqual(bulk.description_text(v),"Etui czarne")
+
+    def test_verified_ean_avoids_search(self):
+        src={"ean":"5901234123457","name":"Etui czarne"}
+        p={"id":"p1","ean":src["ean"],"name":src["name"]}
+        with patch.object(bulk,"allegro_get",return_value=(200,p)),patch.object(bulk,"non_blocking_product_search") as lookup:
+            matched,_,_=bulk.match_existing_product("t","p1",src,{})
+            self.assertEqual(matched,"p1")
+            lookup.assert_not_called()
+
+    def test_conflicting_ean_never_fast_matches(self):
+        src={"ean":"5901234123457","name":"Etui czarne"}
+        p={"id":"p1","ean":"5901234123464","name":src["name"]}
+        with patch.object(bulk,"allegro_get",return_value=(200,p)),patch.object(bulk,"non_blocking_product_search") as lookup:
+            matched,_,_=bulk.match_existing_product("t","p1",src,{})
+            self.assertIsNone(matched)
+            lookup.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()
