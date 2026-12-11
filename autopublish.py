@@ -6,6 +6,7 @@ profit floor are activated. Failures are recorded without forcing publication.
 """
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -17,7 +18,7 @@ import requests
 
 from catalog import db, meta, refresh_ready
 from saleplan import API, ACCEPT, allegro_get, decimal_value, simulated_price, stock_value
-from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID, supplier_details, non_blocking_product_search, supplier_description
+from autolister import SHIPPING_ID, RETURN_ID, COMPLAINT_ID, supplier_details, non_blocking_product_search, supplier_description, _catalog_values, _mpn_key, _identity_conflict, valid_gtin, _DescriptionText
 from draft_repair import producer_id
 from pricing import profit_margin
 
@@ -82,7 +83,7 @@ def patch(token, offer_id, values):
     return res.status_code
 
 
-def repair_catalog_data(token, offer, item, pid, detail, sku, publication):
+def repair_catalog_data(token, offer, item, pid, detail, sku, publication, known_product=None):
     """Refresh only verified catalog safety data; preserve current offer content."""
     errors = (offer.get("validation") or {}).get("errors") or []
     codes = {e.get("code") for e in errors if isinstance(e,dict)}
@@ -91,9 +92,12 @@ def repair_catalog_data(token, offer, item, pid, detail, sku, publication):
                 "ConstraintViolationException.GallerySize"}
     if not codes.intersection(relevant):
         return offer
-    status, product = allegro_get(token, "/sale/products/" + str(pid))
-    if status != 200 or str(product.get("id")) != str(pid):
-        return offer
+    if known_product is None:
+        status, product = allegro_get(token, "/sale/products/" + str(pid))
+        if status != 200 or str(product.get("id")) != str(pid):
+            return offer
+    else:
+        product = known_product
     safety = product.get("productSafety") or {}
     producer_missing = "RESPONSIBLE_PRODUCER_NOT_SPECIFIED" in codes
     safety_missing = "SAFETY_INFO_NOT_DEFINED" in codes
@@ -147,6 +151,56 @@ def repair_catalog_data(token, offer, item, pid, detail, sku, publication):
     return saved
 
 
+def match_existing_product(token, pid, source, detail):
+    """Reuse the actual linked catalog product only if explicit identifiers agree."""
+    gtin = str(source["ean"] or "").strip()
+    if not pid or not valid_gtin(gtin):
+        return None, "Brak poprawnego EAN lub produktu", None
+    status, product = allegro_get(token, "/sale/products/" + str(pid))
+    if status in (408, 425, 429) or status >= 500:
+        raise requests.RequestException("Katalog Allegro HTTP " + str(status))
+    if status == 200 and str(product.get("id")) == str(pid):
+        eans = _catalog_values(product, ("EAN","GTIN","EAN (GTIN)","Kod EAN"), ("225693",))
+        if product.get("ean"):
+            eans.append(str(product["ean"]))
+        exact = gtin.lstrip("0") in {re.sub(r"\D","",x).lstrip("0") for x in eans}
+        mpn = str(detail.get("mpn") or "")
+        brand = str(detail.get("manufacturer_name") or "")
+        codes = _catalog_values(product, ("Kod producenta","MPN","Numer katalogowy producenta","Manufacturer code","Kod produktu"))
+        brands = _catalog_values(product, ("Marka","Producent","Brand","Manufacturer"))
+        conflict = (_mpn_key(mpn) and codes and _mpn_key(mpn) not in {_mpn_key(x) for x in codes})
+        conflict = conflict or (_mpn_key(brand) and brands and _mpn_key(brand) not in {_mpn_key(x) for x in brands})
+        if exact and not conflict and not _identity_conflict(str(source["name"] or ""), str(product.get("name") or ""), mpn):
+            return str(pid), "", product
+        if eans and not exact:
+            return None, "Sprzeczny EAN istniejącej oferty", None
+        if conflict:
+            return None, "Sprzeczny producent lub kod produktu", None
+    # Fall back to the full identity search; never accept an ambiguous catalog result.
+    matched, why = non_blocking_product_search(token, gtin, str(source["name"] or ""),
+        str(detail.get("mpn") or ""), str(detail.get("manufacturer_name") or ""))
+    return matched, why, product if status == 200 and str(product.get("id")) == str(pid) else None
+
+
+def description_text(value):
+    """Compare actual text, not harmless HTML formatting normalized by Allegro."""
+    if not isinstance(value, dict):
+        return ""
+    texts = []
+    for section in value.get("sections") or []:
+        for item in section.get("items") or []:
+            if item.get("type") == "TEXT":
+                parser = _DescriptionText()
+                parser.feed(str(item.get("content") or ""))
+                texts.append(" ".join("".join(parser.parts).split()))
+    return " ".join(t for t in texts if t)
+
+
+def same_description(actual, expected):
+    target = description_text(expected)
+    return bool(target) and description_text(actual) == target
+
+
 def review_one(token, row):
     sku, offer_id = row["sku"], row["offer_id"]
     result = "hold"
@@ -191,8 +245,7 @@ def review_one(token, row):
         return "hold", "Niepotwierdzony zestaw produktowy", offer_id
     item = product_set[0]
     pid = (item.get("product") or {}).get("id")
-    matched, why = non_blocking_product_search(token, str(source["ean"] or ""), str(source["name"] or ""),
-        str(detail.get("mpn") or ""), str(detail.get("manufacturer_name") or ""))
+    matched, why, known_product = match_existing_product(token, pid, source, detail)
     if not pid or matched != pid:
         return "hold", "Niepotwierdzona zgodność produktu z HomeScreen: " + str(why or ""), offer_id
     # Prefer catalog-derived GPSR, not invented manufacturer or safety data.
@@ -201,7 +254,7 @@ def review_one(token, row):
         return "hold", "Brak raportu walidacji Allegro", offer_id
     problems = validation.get("errors") or []
     if problems:
-        offer = repair_catalog_data(token, offer, item, pid, detail, sku, publication)
+        offer = repair_catalog_data(token, offer, item, pid, detail, sku, publication, known_product)
         problems = (offer.get("validation") or {}).get("errors") or []
         if not isinstance(offer.get("validation"),dict):
             return "hold", "Brak potwierdzonej walidacji po poprawce", offer_id
@@ -210,40 +263,14 @@ def review_one(token, row):
     desired_description = supplier_description(detail)
     if not desired_description:
         return "hold", "Brak poprawnego opisu HomeScreen", offer_id
-    if offer.get("description") != desired_description:
-        status = patch(token, offer_id, {"description": desired_description})
-        if status not in (200, 202):
-            return "hold", "Opis HomeScreen odrzucony: HTTP " + str(status), offer_id
-        time.sleep(2)
-        status, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
-        if (status != 200 or str(offer.get("id")) != str(offer_id)
-                or (offer.get("external") or {}).get("id") != str(sku)[:100]
-                or (offer.get("publication") or {}).get("status") != publication
-                or offer.get("description") != desired_description
-                or not isinstance(offer.get("validation"), dict)
-                or offer["validation"].get("errors")):
-            return "hold", "Opis HomeScreen niepotwierdzony", offer_id
     delivery = (offer.get("delivery") or {}).get("shippingRates") or {}
     after = offer.get("afterSalesServices") or {}
     returned = (after.get("returnPolicy") or {}).get("id")
     implied = (after.get("impliedWarranty") or {}).get("id")
-    if (delivery.get("id") != SHIPPING_ID or returned != RETURN_ID
-            or implied != COMPLAINT_ID):
-        return "hold", "Niepotwierdzony cennik lub warunki sprzedaży", offer_id
+    if not all((SHIPPING_ID, RETURN_ID, COMPLAINT_ID)):
+        return "hold", "Brak skonfigurowanych warunków sprzedaży", offer_id
     stock = int((offer.get("stock") or {}).get("available") or 0)
     wanted_stock = min(10, qty)
-    if stock < 1 or stock > qty:
-        code = patch(token, offer_id, {"stock": {"available": wanted_stock}})
-        if code not in (200, 202):
-            return "hold", "Korekta stanu nieudana: HTTP " + str(code), offer_id
-        time.sleep(2)
-        code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
-        if (code != 200 or str(offer.get("id")) != str(offer_id)
-                or (offer.get("external") or {}).get("id") != str(sku)[:100]
-                or (offer.get("publication") or {}).get("status") != publication
-                or (offer.get("stock") or {}).get("available") != wanted_stock
-                or (offer.get("validation") or {}).get("errors")):
-            return "hold", "Korekta stanu niepotwierdzona", offer_id
     selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
     if selling_price.get("currency") != "PLN":
         return "hold", "Waluta oferty nie jest PLN", offer_id
@@ -260,21 +287,55 @@ def review_one(token, row):
     _, real_profit = profit_margin(desired, cost, fees)
     if real_profit < 0:
         return "hold", "Strata przy cenie z reguły; cena nie została podniesiona", offer_id
+
+    # One edit, one verification instead of separate edits and repeated reads.
+    changes = {}
+    if not same_description(offer.get("description"), desired_description):
+        changes["description"] = desired_description
+    if stock < 1 or stock > qty:
+        changes["stock"] = {"available": wanted_stock}
     if gross != desired:
-        code = patch(token, offer_id, {
-            "sellingMode": {"price": {"amount": str(desired), "currency": "PLN"}}
-        })
-        if code not in (200, 202):
-            return "hold", "Zmiana ceny nie powiodła się: HTTP " + str(code), offer_id
-        time.sleep(2)
-        code, offer = allegro_get(token, "/sale/product-offers/" + offer_id)
-        selling_price = ((offer.get("sellingMode") or {}).get("price") or {})
-        if (code != 200 or decimal_value(selling_price.get("amount")) != desired
-                or selling_price.get("currency") != "PLN"
-                or (offer.get("publication") or {}).get("status") != publication
-                or (offer.get("category") or {}).get("id") != category
-                or (offer.get("validation") or {}).get("errors")):
-            return "hold", "Cena lub stan oferty niepotwierdzone po zmianie", offer_id
+        changes["sellingMode"] = {"price": {"amount": str(desired), "currency": "PLN"}}
+    if delivery.get("id") != SHIPPING_ID:
+        changes["delivery"] = {"shippingRates":{"id":SHIPPING_ID}}
+    if returned != RETURN_ID or implied != COMPLAINT_ID:
+        changes["afterSalesServices"] = {
+            "returnPolicy":{"id":RETURN_ID},"impliedWarranty":{"id":COMPLAINT_ID}}
+    if changes:
+        status = patch(token, offer_id, changes)
+        if status not in (200, 202):
+            return "hold", "Korekta oferty odrzucona: HTTP " + str(status), offer_id
+        for delay in (1, 2, 4):
+            time.sleep(delay)
+            code, saved = allegro_get(token, "/sale/product-offers/" + offer_id)
+            if code in (408,425,429) or code >= 500:
+                raise requests.RequestException("Odczyt po korekcie HTTP " + str(code))
+            if code != 200:
+                continue
+            saved_set = saved.get("productSet") or []
+            saved_price = ((saved.get("sellingMode") or {}).get("price") or {})
+            saved_stock = (saved.get("stock") or {}).get("available")
+            saved_after = saved.get("afterSalesServices") or {}
+            if (str(saved.get("id")) == str(offer_id)
+                and (saved.get("external") or {}).get("id") == str(sku)[:100]
+                and (saved.get("publication") or {}).get("status") == publication
+                and len(saved_set) == 1 and (saved_set[0].get("product") or {}).get("id") == pid
+                and (saved.get("category") or {}).get("id") == category
+                and saved_price.get("currency") == "PLN"
+                and decimal_value(saved_price.get("amount")) == desired
+                and isinstance(saved_stock,int) and 0 < saved_stock <= qty
+                and ((saved.get("delivery") or {}).get("shippingRates") or {}).get("id") == SHIPPING_ID
+                and (saved_after.get("returnPolicy") or {}).get("id") == RETURN_ID
+                and (saved_after.get("impliedWarranty") or {}).get("id") == COMPLAINT_ID
+                and same_description(saved.get("description"), desired_description)
+                and isinstance(saved.get("validation"),dict)):
+                errors = saved["validation"].get("errors") or []
+                if errors:
+                    return "draft", task_error({"errors":errors}), offer_id
+                offer = saved
+                break
+        else:
+            return "hold", "Korekta niepotwierdzona po odczycie", offer_id
 
     return "batch_ready", "Zweryfikowana; cena " + str(desired) + " PLN; wynik po kosztach " + str(
         real_profit.quantize(Decimal("0.01"))), offer_id
