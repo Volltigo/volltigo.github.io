@@ -1,0 +1,17 @@
+name: 4KOM tests
+on:
+  push:
+    branches: [voltigo-4kom-pricing-v1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m py_compile fourkom_pricing.py fourkom_catalog.py app.py
+      - run: python -m unittest -v test_fourkom_pricing
