@@ -539,6 +539,29 @@ def review_capacity(c):
     return max(0, min(MAX_PUBLISH-active, REVIEW_BATCH_SIZE*2-queued))
 
 
+def batch_due():
+    """Coalesce validated work briefly; don't submit a separate command for every item."""
+    with db() as c:
+        count, age = c.execute(
+            "SELECT count(*),max((julianday('now')-julianday(updated_at))*86400) "
+            "FROM allegro_queue WHERE status='batch_ready'").fetchone()
+    return count >= min(64,BATCH_SIZE) or (count > 0 and age is not None and age >= 30)
+
+
+def requeue_improved_checks(c):
+    if meta(c,"voltigo_throughput_round","") == "v2":
+        return 0
+    count = c.execute("""UPDATE allegro_queue SET status='ready',updated_at=datetime('now','-2 minutes')
+                       WHERE status='hold' AND coalesce(offer_id,'')!=''
+                       AND (reason LIKE 'Brak poprawnego opisu%' OR reason LIKE 'Opis HomeScreen%'
+                         OR reason LIKE 'Stan oferty wymaga korekty%' OR reason LIKE 'Korekta stanu%'
+                         OR reason LIKE 'Niepotwierdzony cennik%' OR reason LIKE 'Cena lub stan oferty%')""").rowcount
+    c.execute("INSERT INTO meta(key,value) VALUES ('voltigo_throughput_round','v2') "
+              "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    c.commit()
+    return count
+
+
 def run_publisher(valid_token):
     with GUARD:
         COUNTERS["active"] = True
@@ -548,6 +571,7 @@ def run_publisher(valid_token):
             init_batches(c)
             c.execute("UPDATE allegro_queue SET status='ready' WHERE status IN ('checking','batch_ready')")
             c.commit()
+            print("VOLTIGO_THROUGHPUT: REQUEUED", requeue_improved_checks(c), flush=True)
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="publish") as pool:
             in_flight = set()
             next_poll = 0.0
@@ -574,7 +598,7 @@ def run_publisher(valid_token):
                         if not pending:
                             with db() as c:
                                 active = c.execute("SELECT COUNT(*) FROM allegro_queue WHERE status IN ('active','activating','bulk_pending')").fetchone()[0]
-                            if active < MAX_PUBLISH and reserve_batch(MAX_PUBLISH-active):
+                            if active < MAX_PUBLISH and batch_due() and reserve_batch(MAX_PUBLISH-active):
                                 pending = pending_batch()
                         if pending:
                             process_batch(token, pending)
