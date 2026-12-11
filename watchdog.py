@@ -60,6 +60,9 @@ def supervise():
             ensure_workers(now)
             with db() as c:
                 queue = dict(c.execute("SELECT status,COUNT(*) FROM allegro_queue GROUP BY status"))
+                reasons = [{"status":r[0],"reason":r[1],"count":r[2]} for r in c.execute(
+                    "SELECT status,substr(coalesce(reason,''),1,150),count(*) FROM allegro_queue "
+                    "WHERE status IN ('hold','draft','blocked') GROUP BY 1,2 ORDER BY count(*) DESC LIMIT 12")]
                 if now-last_retry >= 300:
                     count = requeue_transient(c)
                     c.commit()
@@ -90,7 +93,7 @@ def supervise():
                                         "starts":spec["starts"]} for name,spec in WORKERS.items()},
                        "queue":queue,"allegro_active":active,"allegro_checked_at":stamp,
                        "active_per_hour_estimate":rate,"unchanged_queue_seconds":int(now-last_progress),
-                       "api":rate_health()}
+                       "api":rate_health(),"top_blockers":reasons}
                 STATE.update(state)
             if now-last_log>=60:
                 print("VOLTIGO_WATCHDOG: STATUS "+json.dumps(state),flush=True)
