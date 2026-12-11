@@ -67,7 +67,7 @@ PANEL = """
 <section class="box"><h2>HomeScreen / produkty</h2><p><a class="action" href="/homescreen">Połącz automatyczne zamówienia HomeScreen</a></p><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
 <section class="box"><h2>Model biznesowy</h2><p><a class="action" href="/business">Rentowność i strategia cenowa</a></p><p class="muted">Audyt kosztów i prowizji — bez automatycznych zmian cen.</p></section><section class="box"><h2>Centrum dowodzenia</h2><p><a class="action" href="/monitor">Liczba aktywnych ofert na Allegro, ceny, kolejka i zamówienia</a></p><p class="muted">Dane na żywo z Allegro, Lokalny nadzór co 5 sekund; potwierdzenia Allegro co minutę.</p></section>
-<section class="box"><h2>Oferty Allegro</h2><p><a class="action" href="/orders">Zamówienia — automatyczny odbiór</a></p><p><a class="action" href="/auto">Automatyczne wystawianie — kolejka</a></p><p><a class="action" href="/allegro">Przygotowanie i kontrola wystawiania</a></p></section><section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
+<section class="box"><h2>Oferty Allegro</h2><p><a class="action" href="/offers">Wszystkie aukcje i tempo wystawiania</a></p><p><a class="action" href="/orders">Zamówienia — automatyczny odbiór</a></p><p><a class="action" href="/auto">Automatyczne wystawianie — kolejka</a></p><p><a class="action" href="/allegro">Przygotowanie i kontrola wystawiania</a></p></section><section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
 <p class="muted">Import pełnego katalogu, reguły cenowe, automatyzacja ofert i zamówień to osobne etapy. Nic nie jest publikowane bez sprawdzenia konfiguracji.</p></section>
 </main><script>
 let timer;
@@ -348,5 +348,7 @@ register_monitoring(app, protected, valid_token)
 
 from business_model import register_business
 register_business(app, protected, valid_token)
+from offers_dashboard import register_offers
+register_offers(app, protected, valid_token)
 from watchdog import start as start_watchdog
 start_watchdog()
