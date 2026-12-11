@@ -1,11 +1,8 @@
-"""4KOM pricing prototype. No network access or publishing side effects.
+"""Fail-closed per-EAN price calculation. No external API or publishing side effects."""
+from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
 
-All supplier and customer prices are gross PLN. Compare total delivered prices
-for identical EANs. Fee rate is the effective commission on the total collected;
-pass the effective deductible VAT factor for that fee, or 1 for conservative
-non-deductible treatment. Never use unverified fees or market data to publish.
-"""
-from decimal import Decimal as D, ROUND_CEILING
+MIN_PROFIT_NET = D("2.00")
+CENT = D("0.01")
 
 def dec(value):
     v = D(str(value))
@@ -13,39 +10,50 @@ def dec(value):
         raise ValueError("Non-finite input")
     return v
 
-def supplier_delivery(gross_basket, carrier_gross):
-    basket, carrier = map(dec, (gross_basket, carrier_gross))
-    if basket < 0 or carrier < 0:
-        raise ValueError("Negative cost")
-    # Conservative at the ambiguous exact thresholds until supplier confirms.
-    if basket > D("400"):
-        return D("0")
-    return carrier + (D("19.90") if basket <= D("100") else D("0"))
-
-def quote(*, purchase_gross, carrier_gross, fee_rate, minimum_profit_net,
+def quote(*, purchase_gross, supplier_delivery_gross, fee_rate,
           market_total_gross, stock, other_cost_net, purchase_vat_factor,
           delivery_vat_factor, sale_vat_factor, fee_vat_factor,
-          market_verified=False, fees_verified=False):
-    purchase, carrier, fee, profit, market, other, pv, dv, sv, fv = map(
-        dec, (purchase_gross, carrier_gross, fee_rate, minimum_profit_net,
+          minimum_profit_net=MIN_PROFIT_NET, market_verified=False,
+          fees_verified=False, supplier_verified=False, stock_verified=False,
+          ean_verified=False, listing_verified=False):
+    purchase, shipping, fee, profit, market, other, pv, dv, sv, fv = map(
+        dec, (purchase_gross, supplier_delivery_gross, fee_rate, minimum_profit_net,
               market_total_gross, other_cost_net, purchase_vat_factor,
               delivery_vat_factor, sale_vat_factor, fee_vat_factor))
-    if min(purchase, carrier, fee, profit, market, other) < 0 or min(pv,dv,sv,fv) < 1:
+    if min(purchase, shipping, fee, profit, market, other) < 0 or min(pv,dv,sv,fv) < 1:
         raise ValueError("Invalid costs or VAT")
+    profit = max(profit, MIN_PROFIT_NET)
     denominator = 1/sv - fee/fv
     if denominator <= 0 or fee >= 1:
         raise ValueError("Invalid commission")
-    shipping = supplier_delivery(purchase, carrier)
     cost = purchase/pv + shipping/dv + other
-    floor = ((cost + profit)/denominator).quantize(D("0.01"), rounding=ROUND_CEILING)
+    floor = ((cost + profit)/denominator).quantize(CENT, rounding=ROUND_CEILING)
+    market = market.quantize(CENT, rounding=ROUND_FLOOR)
+    target = max(floor, market - CENT)
+    verified = all((market_verified, fees_verified, supplier_verified,
+                    stock_verified, ean_verified, listing_verified))
     if stock <= 0:
         status = "OUT_OF_STOCK"
-    elif not market_verified or not fees_verified or market <= 0:
+    elif not verified or market <= 0:
         status = "UNVERIFIED"
     elif market < floor:
         status = "UNPROFITABLE"
     else:
         status = "CANDIDATE"
-    return {"minimum_total_gross": str(floor), "supplier_shipping_gross": str(shipping),
-            "market_total_gross": str(market), "status": status,
+    eligible = status == "CANDIDATE"
+    return {"minimum_total_gross": str(floor),
+            "supplier_shipping_gross": str(shipping),
+            "market_total_gross": str(market),
+            "proposed_total_gross": str(target) if eligible else None,
+            "estimated_profit_net_before_income_tax": str(
+                (target*denominator-cost).quantize(CENT, rounding=ROUND_FLOOR)
+            ) if eligible else None,
+            "status": status, "eligible_for_draft": eligible,
             "publish": False}
+
+# Caller must verify freshness, exact EAN/variant, stock, supplier costs,
+# shipping charged to customer, platform fees and listing requirements;
+# compare like-for-like total delivered price. Other cost includes expected
+# returns, handling, fixed platform charges, and all other per-order costs.
+# Never turn eligibility into live publication without an independent
+# recheck immediately before the API call. No automatic publication here.
