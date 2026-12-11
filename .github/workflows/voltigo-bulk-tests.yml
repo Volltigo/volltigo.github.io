@@ -1,7 +1,7 @@
 name: Voltigo bulk safety tests
 on:
   push:
-    branches: [voltigo-recovery-all-v1, voltigo-fast-publication-v1, voltigo-homescreen-refresh-v1, voltigo-allegro-throttle-v1, voltigo-identifier-first-v1, voltigo-pipeline-v1, voltigo-watchdog-v1, voltigo-live-price-sample-v1]
+    branches: [voltigo-throughput-v2]
 permissions:
   contents: read
 jobs:
