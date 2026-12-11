@@ -103,13 +103,17 @@ public final class MainActivity extends Activity {
         case "home":
             label("Pulpit firmy");note("Najważniejsze dane w jednym miejscu.");
             String stamp=allegro()==null?"":allegro().optString("fetched_at","");
-            pair(card("Aktywne aukcje",active(),"Licznik Allegro",GREEN,()->show("offers")),card("Zamówienia",value(local(),"orders"),"Łącznie w systemie",ORANGE,()->show("orders")));
+            pair(card("Aktywne aukcje",active(),"Kliknij, aby zobaczyć listę",GREEN,()->open("/offers?status=ACTIVE")),card("Zamówienia",value(local(),"orders"),"Łącznie w systemie",ORANGE,()->show("orders")));
             pair(card("Produkty",value(local(),"products"),"Katalog HomeScreen",TXT,()->show("products")),card("Zablokowane",blocked(),"Wymagają uwagi",RED,()->show("automation")));
             label("Zarządzaj");section("Sprzedaż i zysk","Przegląd finansów",()->show("sales"));section("Automatyzacje","Status kolejki i błędy",()->show("automation"));section("Ustawienia","Integracje, serwer, wylogowanie",()->show("settings"));
             if(!stamp.isEmpty()&&!"null".equals(stamp))note("Odczyt Allegro: "+stamp);break;
         case "offers":
-            label("Aukcje Allegro");note("Licznik Allegro i osobno lokalna kolejka Voltigo.");
-            pair(card("Aktywne",active(),"Opublikowane",GREEN,null),card("Nieaktywne",value(counts(),"INACTIVE"),"Według Allegro",TXT,null));
+            label("Aukcje Allegro");note("Kliknij licznik, aby zobaczyć listę ofert.");
+            JSONObject pace=sub(monitor,"throughput");
+            add(body,card("Tempo netto aktywnych",value(pace,"net_per_hour")+" / h","Cel 1000/h • przyrost aktywnych ofert",ORANGE,()->open("/offers")));gap(body,12);
+            add(body,card("Wszystkie oferty","Otwórz","Pełna lista Allegro",TXT,()->open("/offers?status=ALL")));gap(body,12);
+            pair(card("Aktywne",active(),"Opublikowane",GREEN,()->open("/offers?status=ACTIVE")),card("Nieaktywne",value(counts(),"INACTIVE"),"Szkice",TXT,()->open("/offers?status=INACTIVE")));
+            pair(card("Zakończone",value(counts(),"ENDED"),"Otwórz listę",TXT,()->open("/offers?status=ENDED")),card("Aktywowane",value(counts(),"ACTIVATING"),"Otwórz listę",ORANGE,()->open("/offers?status=ACTIVATING")));
             pair(card("W kolejce",queued(),"Szkice i przetwarzanie",ORANGE,null),card("Zablokowane",blocked(),"Lokalna kolejka",RED,null));
             section("Szczegóły aukcji","Kolejka, przyczyny i ostatnie operacje",()->open("/auto"));section("Monitoring Allegro","Aktualny odczyt z serwera",()->open("/monitor"));break;
         case "orders":
@@ -130,9 +134,9 @@ public final class MainActivity extends Activity {
         case "sales":
             label("Sprzedaż i zysk");note("Kwoty będą dostępne po wdrożeniu rozliczeń na serwerze.");
             pair(card("Obrót","—","Brak danych finansowych",TXT,null),card("Zysk","—","Brak danych o kosztach",TXT,null));
-            section("Zamówienia","Przejdź do sprzedaży",()->show("orders"));section("Ustawienia Allegro","Połączenie i cenniki",()->open("/allegro"));break;
+            section("Model biznesowy","Rentowność i strategia cenowa",()->open("/business"));section("Zamówienia","Przejdź do sprzedaży",()->show("orders"));section("Ustawienia Allegro","Połączenie i cenniki",()->open("/allegro"));break;
         default:
-            label("Ustawienia");section("Produkty","Katalog HomeScreen",()->show("products"));section("Automatyzacje","Kolejka i błędy",()->show("automation"));section("Sprzedaż i zysk","Przegląd finansów",()->show("sales"));section("Integracja Allegro","Połączenie konta",()->open("/allegro"));section("HomeScreen","Zamówienia i etykiety",()->open("/homescreen"));section("Adres serwera",Uri.parse(base).getHost(),()->serverDialog());section("Pełny panel","Wszystkie funkcje serwera",()->open("/"));section("Wyloguj","Zakończ sesję na tym telefonie",()->new AlertDialog.Builder(this).setTitle("Wylogować się?").setNegativeButton("Anuluj",null).setPositiveButton("Wyloguj",(d,w)->{generation++;clear();loggingIn=true;open("/logout");}).show());note("Voltigo 2.0 • Android");break;
+            label("Ustawienia");section("Produkty","Katalog HomeScreen",()->show("products"));section("Automatyzacje","Kolejka i błędy",()->show("automation"));section("Sprzedaż i zysk","Przegląd finansów",()->show("sales"));section("Integracja Allegro","Połączenie konta",()->open("/allegro"));section("HomeScreen","Zamówienia i etykiety",()->open("/homescreen"));section("Adres serwera",Uri.parse(base).getHost(),()->serverDialog());section("Pełny panel","Wszystkie funkcje serwera",()->open("/"));section("Wyloguj","Zakończ sesję na tym telefonie",()->new AlertDialog.Builder(this).setTitle("Wylogować się?").setNegativeButton("Anuluj",null).setPositiveButton("Wyloguj",(d,w)->{generation++;clear();loggingIn=true;open("/logout");}).show());note("Voltigo 3.0 • Android");break;
         }
     }
     private String translate(String s){switch(s.toUpperCase(Locale.ROOT)){case "NEW":return "Nowe";case "READY_FOR_PROCESSING":return "Gotowe do realizacji";case "SENT":return "Wysłane";case "CANCELLED":return "Anulowane";case "PAID":return "Opłacone";default:return s.isEmpty()?"Nieznany":s;}}
