@@ -1,7 +1,7 @@
 name: Voltigo bulk safety tests
 on:
   push:
-    branches: [voltigo-business-model-v1]
+    branches: [voltigo-offers-dashboard-v1]
 permissions:
   contents: read
 jobs:
@@ -14,4 +14,4 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python -m py_compile monitoring.py watchdog.py app.py allegro_throttle.py catalog.py autopublish.py autolister.py inventory.py
-      - run: python -m unittest -v test_business_model.py test_fulfillment_readiness.py test_bulk_publication.py test_allegro_throttle.py test_identifier_match.py test_watchdog.py test_live_price.py
+      - run: python -m unittest -v test_offers_dashboard.py test_business_model.py test_fulfillment_readiness.py test_bulk_publication.py test_allegro_throttle.py test_identifier_match.py test_watchdog.py test_live_price.py
