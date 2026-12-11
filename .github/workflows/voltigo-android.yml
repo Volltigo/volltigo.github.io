@@ -1,7 +1,7 @@
 name: Build Voltigo Android APK
 on:
   push:
-    branches: [voltigo-android-v2]
+    branches: [voltigo-android-v3]
     paths: ['android-app/**', '.github/workflows/voltigo-android.yml']
   workflow_dispatch:
 permissions:
@@ -31,12 +31,12 @@ jobs:
           "$tools/zipalign" -f -p 4 build-android/unsigned.apk build-android/aligned.apk
           # Preview signing: a fresh key for this build only. A durable private release key is required for subsequent in-place updates.
           keytool -genkeypair -keystore "$RUNNER_TEMP/voltigo-preview.jks" -storepass android -keypass android -alias voltigo-preview -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Voltigo Preview" -noprompt
-          "$tools/apksigner" sign --ks "$RUNNER_TEMP/voltigo-preview.jks" --ks-key-alias voltigo-preview --ks-pass pass:android --key-pass pass:android --out build-android/out/Voltigo-2.0.apk build-android/aligned.apk
-          "$tools/apksigner" verify --verbose build-android/out/Voltigo-2.0.apk
-          sha256sum build-android/out/Voltigo-2.0.apk
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/voltigo-preview.jks" --ks-key-alias voltigo-preview --ks-pass pass:android --key-pass pass:android --out build-android/out/Voltigo-3.0.apk build-android/aligned.apk
+          "$tools/apksigner" verify --verbose build-android/out/Voltigo-3.0.apk
+          sha256sum build-android/out/Voltigo-3.0.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: Voltigo-Android-2.0
-          path: build-android/out/Voltigo-2.0.apk
+          name: Voltigo-Android-3.0
+          path: build-android/out/Voltigo-3.0.apk
           if-no-files-found: error
           retention-days: 30
