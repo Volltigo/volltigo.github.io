@@ -129,15 +129,17 @@ class _DescriptionText(HTMLParser):
 
 
 def supplier_description(data):
-    raw = str(data.get("description_short") or data.get("description") or "")
-    parser = _DescriptionText()
-    parser.feed(raw[:80000])
-    lines = [" ".join(line.split()) for line in "".join(parser.parts).splitlines()]
-    chunks = [line[:1500] for line in lines if line][:12]
-    if not chunks or any(re.search(r"https?://|www\.|[\w.+-]+@[\w.-]+\.[a-z]{2,}", x, flags=re.I) for x in chunks):
-        return None
-    content = "".join("<p>" + escape(x, quote=False) + "</p>" for x in chunks)
-    return {"sections": [{"items": [{"type": "TEXT", "content": content}]}]}
+    # Prefer the supplier short text, but keep the full description as fallback.
+    for raw in (data.get("description_short"), data.get("description")):
+        parser = _DescriptionText()
+        parser.feed(str(raw or "")[:80000])
+        lines = [" ".join(line.split()) for line in "".join(parser.parts).splitlines()]
+        chunks = [line[:1500] for line in lines if line and not re.search(
+            r"https?://|www\.|[\w.+-]+@[\w.-]+\.[a-z]{2,}",line,flags=re.I)][:12]
+        if chunks:
+            content = "".join("<p>" + escape(x, quote=False) + "</p>" for x in chunks)
+            return {"sections":[{"items":[{"type":"TEXT","content":content}]}]}
+    return None
 
 
 def _lookup_product_candidates(token, value, mode):
