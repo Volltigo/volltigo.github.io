@@ -15,6 +15,7 @@ from flask import jsonify, render_template_string
 from catalog import db, meta, setmeta
 from pricing import pricing_ready
 from saleplan import allegro_get
+from offers_dashboard import record_active, throughput
 
 STATUSES = ("ACTIVE", "ACTIVATING", "INACTIVE", "ENDED")
 REFRESH_SECONDS = 60
@@ -38,10 +39,11 @@ a{color:#a6e2ff}pre{background:#0b1523;padding:14px;overflow-x:auto;border-radiu
 <header><div><h1>Voltigo — Centrum dowodzenia</h1><p class="muted">Dane bezpośrednio z Allegro i bazy Voltigo</p></div><a href="/">Start</a></header>
 <div id="message" class="warn">Wczytuję dane…</div>
 <section class="grid">
-<div class="card"><span>AKTYWNE na Allegro (potwierdzone)</span><strong id="active">—</strong><small>status ACTIVE</small></div>
-<div class="card"><span>W trakcie aktywacji</span><strong id="activating">—</strong></div>
-<div class="card"><span>Szkice na Allegro</span><strong id="inactive">—</strong></div>
-<div class="card"><span>Zakończone na Allegro</span><strong id="ended">—</strong></div>
+<a class="card" href="/offers?status=ALL"><span>Wszystkie oferty</span><strong id="allOffers">—</strong><small>Otwórz listę</small></a><a class="card" href="/offers?status=ACTIVE"><span>AKTYWNE na Allegro (potwierdzone)</span><strong id="active">—</strong><small>Otwórz listę</small></a>
+<a class="card" href="/offers?status=ACTIVE"><span>Tempo netto aktywnych ofert</span><strong id="pace">—</strong><small id="paceNote">Cel 1000/h</small></a>
+<a class="card" href="/offers?status=ACTIVATING"><span>W trakcie aktywacji</span><strong id="activating">—</strong><small>Otwórz listę</small></a>
+<a class="card" href="/offers?status=INACTIVE"><span>Szkice na Allegro</span><strong id="inactive">—</strong><small>Otwórz listę</small></a>
+<a class="card" href="/offers?status=ENDED"><span>Zakończone na Allegro</span><strong id="ended">—</strong><small>Otwórz listę</small></a>
 <div class="card"><span>Produkty HomeScreen w bazie</span><strong id="products">—</strong></div>
 <div class="card"><span>Znane oferty w kolejce</span><strong id="queue">—</strong></div>
 <div class="card"><span>Problemy z wystawianiem</span><strong id="blocked">—</strong></div>
@@ -59,6 +61,7 @@ try{
  const r=await fetch('/api/monitor/status',{credentials:'same-origin'});
  const d=await r.json();if(!r.ok)throw Error(d.error||'Błąd');
  const a=d.allegro||{}, s=a.counts||{}, q=d.local||{};
+ const t=d.throughput||{};el('allOffers').textContent=fmt(Object.keys(s).length===4?Object.values(s).reduce((a,b)=>a+b,0):null);el('pace').textContent=t.net_per_hour==null?'—':fmt(t.net_per_hour)+'/h';el('paceNote').textContent=t.stale?'Brak świeżych danych':t.minutes?'Pomiar '+fmt(t.minutes)+' min · cel 1000/h':'Zbieranie danych';
  el('active').textContent=fmt(s.ACTIVE);el('activating').textContent=fmt(s.ACTIVATING);
  el('inactive').textContent=fmt(s.INACTIVE);el('ended').textContent=fmt(s.ENDED);
  el('products').textContent=fmt(q.products);el('queue').textContent=fmt(q.queue_total);
@@ -185,6 +188,7 @@ def refresh_snapshot(valid_token):
         with db() as c:
             setmeta(c, "monitor_allegro_snapshot", json.dumps(snapshot))
             c.commit()
+        record_active(counts["ACTIVE"])
         STATE["latest_error"] = ""
         if not STATE.get("price_sample_logged"):
             try:
@@ -226,7 +230,7 @@ def register_monitoring(app, protected, valid_token):
         snapshot = stored_snapshot()
         snapshot["error"] = STATE["latest_error"] or snapshot.get("error")
         from watchdog import snapshot as watchdog_snapshot
-        return jsonify(allegro=snapshot, local=local_stats(), watchdog=watchdog_snapshot(),
+        return jsonify(allegro=snapshot, local=local_stats(), watchdog=watchdog_snapshot(), throughput=throughput(),
                        running=STATE["running"],
                        last_attempt=STATE["last_attempt"],
                        refresh_interval_seconds=REFRESH_SECONDS)
