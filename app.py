@@ -352,3 +352,7 @@ from offers_dashboard import register_offers
 register_offers(app, protected, valid_token)
 from watchdog import start as start_watchdog
 start_watchdog()
+
+# Isolated gross-only 4KOM quote API; no publication side effects.
+from fourkom import register_4kom
+register_4kom(app, protected)
