@@ -1,5 +1,8 @@
 """Independent 4KOM catalog; normalized CSV input, no live publication."""
 import csv, io, json, os, tempfile
+import threading, time
+from urllib.parse import urlparse
+import requests
 from pathlib import Path
 from datetime import datetime, timezone
 from flask import request, jsonify, render_template_string, Response
@@ -49,6 +52,52 @@ def parse(raw, kind):
         raise ValueError("Brak produktów")
     return rows
 
+SYNC_LOCK = threading.Lock()
+SYNC_STATUS = {}
+MAX_FEED = 20 * 1024 * 1024
+
+def sync_feed(kind):
+    # Only deployment-admin configured endpoints, never URLs passed by a browser.
+    prefix = "FOURKOM" if kind == "supplier" else "FOURKOM_MARKET"
+    url = os.getenv(prefix + "_NORMALIZED_CSV_URL", "").strip()
+    if not url:
+        return
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Invalid HTTPS feed")
+    allowed = {h.strip().lower() for h in os.getenv(prefix + "_ALLOWED_HOSTS","").split(",") if h.strip()}
+    if parsed.hostname.lower() not in allowed:
+        raise ValueError("Feed host not approved")
+    token = os.getenv(prefix + "_BEARER_TOKEN","").strip()
+    headers = {"Accept":"text/csv, application/octet-stream", "User-Agent":"Voltigo-4KOM/1.0"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = bytearray()
+    with requests.get(url, headers=headers, stream=True, timeout=(15,90), allow_redirects=False) as res:
+        if res.status_code != 200:
+            raise ValueError("Feed returned non-200")
+        for chunk in res.iter_content(65536):
+            data.extend(chunk)
+            if len(data) > MAX_FEED:
+                raise ValueError("Feed exceeds limit")
+    rows = parse(bytes(data),kind)
+    save(kind,rows)
+
+def sync_loop():
+    while True:
+        for kind in ("supplier", "market"):
+            prefix = "FOURKOM" if kind == "supplier" else "FOURKOM_MARKET"
+            if not os.getenv(prefix + "_NORMALIZED_CSV_URL","").strip():
+                continue
+            with SYNC_LOCK:
+                try:
+                    sync_feed(kind)
+                    SYNC_STATUS[kind]="ok"
+                except Exception:
+                    # No credentials or token-bearing URLs in logs or response.
+                    SYNC_STATUS[kind]="sync_failed_previous_snapshot_retained"
+        time.sleep(3600)
+
 def report():
     suppliers, market = read("supplier"), read("market")
     by_ean={}
@@ -91,6 +140,9 @@ async function load(){let id=++seq;try{let d=await api('/api/4kom/products?'+new
 load();</script></html>"""
 
 def register_fourkom(app, protected):
+    if os.getenv("FOURKOM_SYNC_ENABLED", "0") == "1":
+        threading.Thread(target=sync_loop, daemon=True, name="fourkom-feed-sync").start()
+
     @app.get("/4kom")
     @protected
     def fourkom_page():
@@ -130,4 +182,4 @@ def register_fourkom(app, protected):
         state=request.args.get("filter","")
         filtered=[r for r in rows if (not state or r["status"]==state) and (not q or q in " ".join(str(r.get(k) or "") for k in ("ean","sku","name")).casefold())]
         page=max(1,request.args.get("page",1,type=int))
-        return jsonify(count=len(rows),candidates=sum(r["status"]=="candidate" for r in rows),total=len(filtered),products=filtered[(page-1)*30:page*30],supplier_updated=s,market_updated=m)
+        return jsonify(count=len(rows),candidates=sum(r["status"]=="candidate" for r in rows),total=len(filtered),products=filtered[(page-1)*30:page*30],supplier_updated=s,market_updated=m,sync_status=dict(SYNC_STATUS))
