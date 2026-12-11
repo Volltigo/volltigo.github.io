@@ -106,8 +106,16 @@ def simulated_price(cost):
         return None
 
 
+_GET_LOCAL = threading.local()
+
+
 def allegro_get(token, path, params=None):
-    r = requests.get(API + path,
+    # Reuse a TLS connection per worker, retaining the shared Allegro rate gate.
+    session = getattr(_GET_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _GET_LOCAL.session = session
+    r = session.get(API + path,
                      params=params,
                      headers={"Authorization": f"Bearer {token}",
                               "Accept": ACCEPT,
