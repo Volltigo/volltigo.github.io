@@ -21,7 +21,7 @@ def positive_integer(value, allow_zero=False):
     return int(n)
 
 
-def quote(row):
+def quote(row, min_profit_per_unit=MIN_PROFIT_GROSS):
     ean = str(row.get("ean", "")).strip()
     if not (ean.isascii() and ean.isdigit() and len(ean) in (8,12,13,14)
             and sum(int(c)*(3 if i%2 else 1) for i,c in enumerate(reversed(ean)))%10 == 0):
@@ -30,7 +30,9 @@ def quote(row):
     pack_size = positive_integer(row.get("pack_size", 1))
     available_packs = stock // pack_size
     purchase = amount(row["purchase_gross"]) * pack_size
-    required_profit = MIN_PROFIT_GROSS * pack_size
+    required_profit = amount(min_profit_per_unit) * pack_size
+    if required_profit <= 0:
+        raise ValueError("Positive profit floor required")
     shipping = amount(row["supplier_delivery_gross"])
     other = amount(row["other_cost_gross"])
     fixed = amount(row["fixed_fee_gross"])
