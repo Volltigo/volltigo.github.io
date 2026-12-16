@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
 import requests
-from flask import jsonify, request
+from flask import jsonify, request, render_template_string
 from supplier_routing import SUPPLIERS
 from fourkom import positive_integer
 
@@ -142,7 +142,15 @@ def statuses():
                                feed_configured=bool(os.getenv(SUPPLIERS[s]["feed_var"])),error=ERRORS.get(s)))
         return result
 
+PAGE = "<!doctype html><html lang=\"pl\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Voltigo — Hurtownie</title><style>body{background:#0d1624;color:#eef6ff;font:16px system-ui;margin:20px}main{max-width:760px;margin:auto}section{border:1px solid #34506b;border-radius:12px;padding:16px;margin:12px 0;background:#19283b}a{color:#9edbff}button{padding:10px;color:#fff;background:#a84e09;border:0;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}input{max-width:100%}</style><main><a href=\"/\">Wróć do panelu</a><h1>Hurtownie Voltigo</h1><p>Import katalogu nie uruchamia sprzedaży. Dane i ceny każdej hurtowni są przechowywane oddzielnie.</p><section><h2>HomeScreen</h2><a href=\"/catalog\">Katalog HomeScreen</a> · <a href=\"/homescreen\">Realizacja zamówień</a><p id=\"hs\">Sprawdzam konfigurację...</p></section><section><h2>4KOM</h2><p id=\"4kom\">Sprawdzam...</p><input type=\"file\" id=\"file-4kom\" accept=\".csv,text/csv\"><button onclick=\"upload('4kom')\">Wczytaj CSV</button><p><a href=\"/api/supplier-catalog/4kom/products\">Podgląd produktów</a></p></section><section><h2>TelForceOne</h2><p id=\"tfo\">Sprawdzam...</p><input type=\"file\" id=\"file-tfo\" accept=\".csv,text/csv\"><button onclick=\"upload('tfo')\">Wczytaj CSV</button><p><a href=\"/api/supplier-catalog/tfo/products\">Podgląd produktów</a></p></section><pre id=\"result\"></pre></main><script>async function refresh(){try{const a=await fetch('/api/supplier-catalog/status');const d=await a.json();for(const s of d.suppliers){document.getElementById(s.supplier).textContent='Pozycji: '+s.total+' | Stan >0: '+s.available+' | Automatyczne źródło: '+(s.feed_configured?'skonfigurowane':'brak')+' | Ostatni import: '+(s.snapshot?.refreshed_at||'brak')+(s.error?' | Błąd: '+s.error:'')}const b=await fetch('/api/suppliers/status');const v=await b.json();document.getElementById('hs').textContent='Kalkulacja cen: '+(v.homescreen_pricing_ready?'gotowa':'zablokowana')+' — '+v.homescreen_pricing_reason}catch(e){document.getElementById('result').textContent='Błąd odczytu statusu'}}async function upload(s){const file=document.getElementById('file-'+s).files[0];if(!file)return;const p=document.getElementById('result');p.textContent='Import...';try{const r=await fetch('/api/supplier-catalog/'+s+'/import-csv',{method:'POST',headers:{'X-Requested-With':'Voltigo','Content-Type':'text/csv'},body:file});p.textContent=JSON.stringify(await r.json(),null,2);await refresh()}catch(e){p.textContent='Nie udało się wczytać pliku'}}refresh();</script></html>"
+
+
 def register_supplier_catalog(app, protected):
+    @app.get("/suppliers")
+    @protected
+    def supplier_page():
+        return render_template_string(PAGE)
+
     @app.get("/api/supplier-catalog/status")
     @protected
     def supplier_catalog_status():
