@@ -356,3 +356,7 @@ start_watchdog()
 # Isolated gross-only 4KOM quote API; no publication side effects.
 from fourkom import register_4kom
 register_4kom(app, protected)
+
+# Shared supplier preflight, deliberately separate from live publishing.
+from supplier_routing import register_suppliers
+register_suppliers(app, protected)
