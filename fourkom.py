@@ -12,13 +12,25 @@ def amount(v):
         raise ValueError("Invalid nonnegative amount")
     return x
 
+def positive_integer(value, allow_zero=False):
+    if isinstance(value, bool):
+        raise ValueError("Invalid integer")
+    n = D(str(value))
+    if not n.is_finite() or n != n.to_integral_value() or n < (0 if allow_zero else 1):
+        raise ValueError("Invalid integer")
+    return int(n)
+
+
 def quote(row):
     ean = str(row.get("ean", "")).strip()
     if not (ean.isascii() and ean.isdigit() and len(ean) in (8,12,13,14)
             and sum(int(c)*(3 if i%2 else 1) for i,c in enumerate(reversed(ean)))%10 == 0):
         raise ValueError("Invalid EAN checksum")
-    stock = int(row["stock"])
-    purchase = amount(row["purchase_gross"])
+    stock = positive_integer(row["stock"], allow_zero=True)
+    pack_size = positive_integer(row.get("pack_size", 1))
+    available_packs = stock // pack_size
+    purchase = amount(row["purchase_gross"]) * pack_size
+    required_profit = MIN_PROFIT_GROSS * pack_size
     shipping = amount(row["supplier_delivery_gross"])
     other = amount(row["other_cost_gross"])
     fixed = amount(row["fixed_fee_gross"])
@@ -27,22 +39,23 @@ def quote(row):
     if rate >= 1:
         raise ValueError("Invalid fee rate")
     costs = purchase + shipping + other + fixed
-    floor = ((costs + MIN_PROFIT_GROSS)/(1-rate)).quantize(CENT, rounding=ROUND_CEILING)
+    floor = ((costs + required_profit)/(1-rate)).quantize(CENT, rounding=ROUND_CEILING)
     target = max(floor, market-CENT)
     # Round commission up to avoid a sub-2 PLN result due to fee rounding.
     commission = (target*rate).quantize(CENT, rounding=ROUND_CEILING)
     surplus = target-costs-commission
-    if surplus < MIN_PROFIT_GROSS:
-        target += CENT
+    if surplus < required_profit:
+        target = max(target, ((costs + required_profit + CENT)/(1-rate)).quantize(CENT, rounding=ROUND_CEILING))
         commission = (target*rate).quantize(CENT, rounding=ROUND_CEILING)
         surplus = target-costs-commission
     verified = all(row.get(k) is True for k in ("supplier_verified","stock_verified",
         "ean_verified","market_verified","fees_verified","listing_verified"))
-    status = ("OUT_OF_STOCK" if stock <= 0 else
+    status = ("OUT_OF_STOCK" if available_packs <= 0 else
         "UNVERIFIED" if not verified or market <= 0 else
-        "UNPROFITABLE" if target > market or surplus < MIN_PROFIT_GROSS else "CANDIDATE")
+        "UNPROFITABLE" if target > market or surplus < required_profit else "CANDIDATE")
     ok = status == "CANDIDATE"
-    return {"ean":ean,"status":status,"minimum_total_gross":str(floor),
+    return {"ean":ean,"status":status,"pack_size":pack_size,"available_packs":available_packs,
+            "minimum_surplus_gross":str(required_profit),"minimum_total_gross":str(floor),
             "market_total_gross":str(market),"proposed_total_gross":str(target) if ok else None,
             "gross_surplus":str(surplus) if ok else None,
             "eligible_for_review":ok,"publish":False}
