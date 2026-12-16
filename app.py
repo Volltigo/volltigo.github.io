@@ -64,7 +64,7 @@ PANEL = """
 <div id="approve" class="hidden"><p>Otwórz Allegro i zatwierdź dostęp dla VoltigoSystem:</p>
 <a class="action" id="link" target="_blank" rel="noopener noreferrer">Otwórz Allegro</a>
 <p>Kod:</p><p class="code" id="code"></p><p class="muted" id="progress"></p></div></section>
-<section class="box"><h2>HomeScreen / produkty</h2><p><a class="action" href="/homescreen">Połącz automatyczne zamówienia HomeScreen</a></p><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
+<section class="box"><h2>Hurtownie</h2><p><a class="action" href="/suppliers">HomeScreen / 4KOM / TelForceOne</a></p><p class="muted">Oddzielne katalogi, synchronizacja i kontrola gotowości.</p></section><section class="box"><h2>HomeScreen / produkty</h2><p><a class="action" href="/homescreen">Połącz automatyczne zamówienia HomeScreen</a></p><p class="muted">Bezpieczny podgląd danych hurtowni. Nie wystawia ofert.</p><p><a class="action" href="/catalog">Otwórz pełny katalog produktów</a></p>
 <button onclick="preview()">Sprawdź produkty</button><pre id="feed">Jeszcze nie sprawdzano.</pre></section>
 <section class="box"><h2>Model biznesowy</h2><p><a class="action" href="/business">Rentowność i strategia cenowa</a></p><p class="muted">Audyt kosztów i prowizji — bez automatycznych zmian cen.</p></section><section class="box"><h2>Centrum dowodzenia</h2><p><a class="action" href="/monitor">Liczba aktywnych ofert na Allegro, ceny, kolejka i zamówienia</a></p><p class="muted">Dane na żywo z Allegro, Lokalny nadzór co 5 sekund; potwierdzenia Allegro co minutę.</p></section>
 <section class="box"><h2>Oferty Allegro</h2><p><a class="action" href="/offers">Wszystkie aukcje i tempo wystawiania</a></p><p><a class="action" href="/orders">Zamówienia — automatyczny odbiór</a></p><p><a class="action" href="/auto">Automatyczne wystawianie — kolejka</a></p><p><a class="action" href="/allegro">Przygotowanie i kontrola wystawiania</a></p></section><section class="box"><h2>Status wdrożenia</h2><p id="config">Odczytuję...</p>
@@ -360,3 +360,9 @@ register_4kom(app, protected)
 # Shared supplier preflight, deliberately separate from live publishing.
 from supplier_routing import register_suppliers
 register_suppliers(app, protected)
+
+from supplier_catalog import register_supplier_catalog
+register_supplier_catalog(app, protected)
+from pricing import pricing_ready
+print("VOLTIGO_PRICING_READINESS", pricing_ready(), flush=True)
+print("VOLTIGO_WORKER_FLAGS", {k: os.getenv(k, "unset") == "1" for k in ("VOLTIGO_AUTO_DRAFTS", "VOLTIGO_AUTO_PUBLISH", "VOLTIGO_INVENTORY_SYNC")}, flush=True)
